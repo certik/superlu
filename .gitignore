@@ -14,6 +14,10 @@ SRC/superlu_config.h
 /build-f/
 /build-ref-cblas/
 /build-f-cblas/
+/build-lfortran*/
+/build-gfortran*/
+/build-flang*/
+/build-c-*/
 /build-*.log
 
 .dropbox.attr

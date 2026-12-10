@@ -38,7 +38,8 @@ cd "$ROOT"
 JOBS=${JOBS:-$(nproc)}
 EX=$ROOT/EXAMPLE
 DATA=$ROOT/port_tests/data
-OUT0=$ROOT/build-f/port_compare
+BUILD_F=${BUILD_F:-build-f}
+OUT0=$ROOT/$BUILD_F/port_compare
 export OPENBLAS_NUM_THREADS=1
 export OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-PRESCOTT}
 PAIRS="vendor"
@@ -68,9 +69,9 @@ if [ -z "${SKIP_BUILD:-}" ]; then
     fi
     grep "SuperLU Fortran implementation" "$ROOT/build-f.configure.log" | sed 's/^-- /   /'
 fi
-FB=$ROOT/build-f
+FB=$ROOT/$BUILD_F
 
-echo "== ctest (build-f)"
+echo "== ctest ($BUILD_F)"
 if ctest --test-dir "$FB" -j "$JOBS" --output-on-failure > "$FB/ctest.log" 2>&1; then
     grep -E "tests passed" "$FB/ctest.log" | sed 's/^/   /'
     report+=("ctest: $(grep -E 'tests passed' "$FB/ctest.log")")
@@ -169,7 +170,7 @@ run_case cov_ilu_lap25  - port_tests/cov_ilu "$LAP25"
 }
 
 for PAIR in $PAIRS; do
-    if [ $PAIR = vendor ]; then REF=$ROOT/build-ref; FBX=$ROOT/build-f
+    if [ $PAIR = vendor ]; then REF=$ROOT/build-ref; FBX=$ROOT/$BUILD_F
     else REF=$ROOT/build-ref-cblas; FBX=$ROOT/build-f-cblas; fi
     OUT=$OUT0/$PAIR
     mkdir -p "$OUT/ref" "$OUT/f"

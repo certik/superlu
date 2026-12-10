@@ -29,7 +29,7 @@ function ${P}$PivotGrowth(ncols, A, perm_c, L, U) bind(C, name="${P}$PivotGrowth
     integer(c_int), pointer :: L_sup_to_col(:)
     integer(c_int), allocatable :: inv_perm_c(:)
     integer(c_int) :: fsupc, nsupr
-    integer(int_t) :: luptr, nz_in_U, i, j, k, oldcol, lu_off
+    integer(int_t) :: luptr, nz_in_U, i, j, k, oldcol, lu_off, lval_len
     real(${K}$) :: maxaj, maxuj, smlnum
 
     ! Get machine constants.
@@ -51,7 +51,16 @@ function ${P}$PivotGrowth(ncols, A, perm_c, L, U) bind(C, name="${P}$PivotGrowth
     L_rowind_colptr(0:) => L_rowind_colptr
     call c_f_pointer(Lstore%nzval_colptr, L_nzval_colptr, [L%ncol + 1])
     L_nzval_colptr(0:) => L_nzval_colptr
-    call c_f_pointer(Lstore%nzval, Lval, [max(1_int_t, L_nzval_colptr(L%ncol))])
+    lval_len = max(1_int_t, L_nzval_colptr(L%ncol))
+    do k = 0, Lstore%nsuper
+        fsupc = L_sup_to_col(k)
+        if (fsupc >= ncols) exit
+        nsupr = int(L_rowind_colptr(fsupc + 1) - L_rowind_colptr(fsupc), c_int)
+        lval_len = max(lval_len, L_nzval_colptr(fsupc) + &
+            int(min(L_sup_to_col(k + 1), ncols) - fsupc, int_t) * &
+            max(int(nsupr, int_t), 1_int_t) + 1_int_t)
+    end do
+    call c_f_pointer(Lstore%nzval, Lval, [lval_len])
     Lval(0:) => Lval
 
     call c_f_pointer(Ustore%colptr, U_colptr, [U%ncol + 1])
