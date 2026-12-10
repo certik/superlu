@@ -1,0 +1,125 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$ldperm.c (precision template; phase 1 instantiates d).
+!>
+!> ${P}$ldperm finds a row permutation so that the matrix has large entries
+!> on the diagonal, using MC64A/AD.
+!>
+!>   job = 1: maximum cardinality matching (MC21A/AD)
+!>   job = 2: maximize smallest diagonal entry
+!>   job = 3: maximize smallest diagonal entry (alternative algorithm)
+!>   job = 4: maximize sum of diagonal entries
+!>   job = 5: maximize product of diagonal entries and compute row/col scalings
+!>            u, v such that b_ij = a_ij * exp(u_i + v_j)
+function ${P}$ldperm(job, n, nnz, colptr, adjncy, nzval, perm, u, v) &
+    bind(C, name="${P}$ldperm") result(res)
+    use iso_c_binding, only: c_int, c_double, c_size_t, c_ptr, &
+                             c_associated, c_f_pointer, c_sizeof
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_api, only: intMalloc, superlu_malloc, superlu_free, &
+                           superlu_abort_and_exit, slu_PrintInt10, &
+                           mc64id_, mc64ad_
+    use superlu_libc, only: slu_print, c_string, NL
+    use superlu_fmt, only: fmt_d
+    implicit none
+    integer(c_int), value :: job
+    integer(c_int), value :: n
+    integer(int_t), value :: nnz
+    integer(int_t) :: colptr(0:*)
+    integer(int_t) :: adjncy(0:*)
+    ${T}$ :: nzval(0:*)
+    integer(c_int) :: perm(0:*)
+    real(${K}$) :: u(0:*)
+    real(${K}$) :: v(0:*)
+    integer(c_int) :: res
+
+    integer(int_t) :: i, num, liw, ldw, ljob, ln, idum
+    integer(int_t) :: icntl(10), info(10)
+    type(c_ptr) :: iw_ptr, dw_ptr
+    integer(int_t), pointer, contiguous :: iw(:)
+    real(c_double), pointer, contiguous :: dw(:)
+#:if P != 'd'
+    type(c_ptr) :: nzval_d_ptr
+    real(c_double), pointer, contiguous :: nzval_d(:)
+#:endif
+
+    ln = int(n, int_t)
+    ljob = int(job, int_t)
+
+    liw = 5_int_t * ln
+    if (job == 3_c_int) liw = 10_int_t * ln + nnz
+    iw_ptr = intMalloc(liw)
+    if (.not. c_associated(iw_ptr)) then
+        call superlu_abort_and_exit(c_string("Malloc fails for iw[]" // NL))
+    end if
+    call c_f_pointer(iw_ptr, iw, [liw])
+
+    ldw = 3_int_t * ln + nnz
+    dw_ptr = superlu_malloc(int(ldw, c_size_t) * c_sizeof(0.0_c_double))
+    if (.not. c_associated(dw_ptr)) then
+        call superlu_abort_and_exit(c_string("Malloc fails for dw[]" // NL))
+    end if
+    call c_f_pointer(dw_ptr, dw, [ldw])
+    dw(0:ldw - 1) => dw
+
+    ! Increment one to get 1-based indexing.
+    do i = 0_int_t, ln
+        colptr(i) = colptr(i) + 1_int_t
+    end do
+    do i = 0_int_t, nnz - 1_int_t
+        adjncy(i) = adjncy(i) + 1_int_t
+    end do
+
+    ! MC64AD assumes perm(i) = j means column i of permuted A is column j of
+    ! original A, which is the reverse of SuperLU's permutation convention,
+    ! so it is already the inverse needed for row permutation.
+    idum = mc64id_(icntl)
+
+#:if P == 'd'
+    idum = mc64ad_(ljob, ln, nnz, colptr, adjncy, nzval, num, perm, &
+                   liw, iw, ldw, dw, icntl, info)
+#:else
+    nzval_d_ptr = superlu_malloc(int(nnz, c_size_t) * c_sizeof(0.0_c_double))
+    call c_f_pointer(nzval_d_ptr, nzval_d, [nnz])
+    nzval_d(0:nnz - 1) => nzval_d
+    do i = 0_int_t, nnz - 1_int_t
+        nzval_d(i) = real(nzval(i), c_double)
+    end do
+    idum = mc64ad_(ljob, ln, nnz, colptr, adjncy, nzval_d, num, perm, &
+                   liw, iw, ldw, dw, icntl, info)
+#:endif
+
+    if (info(1) == 1_int_t) then
+        ! Structurally singular
+        call slu_print(".. The last " // fmt_d(int(ln - num, c_int)) // &
+                       " permutations:" // NL)
+        call slu_PrintInt10(c_string("perm"), int(ln - num, c_int), perm(num))
+    end if
+
+    ! Restore to 0-based indexing.
+    do i = 0_int_t, ln
+        colptr(i) = colptr(i) - 1_int_t
+    end do
+    do i = 0_int_t, nnz - 1_int_t
+        adjncy(i) = adjncy(i) - 1_int_t
+    end do
+    do i = 0_int_t, ln - 1_int_t
+        perm(i) = perm(i) - 1_c_int
+    end do
+
+    if (job == 5_c_int) then
+        do i = 0_int_t, ln - 1_int_t
+            u(i) = real(dw(i), ${K}$)
+            v(i) = real(dw(ln + i), ${K}$)
+        end do
+    end if
+
+    call superlu_free(iw_ptr)
+    call superlu_free(dw_ptr)
+#:if P != 'd'
+    call superlu_free(nzval_d_ptr)
+#:endif
+
+    res = int(info(1), c_int)
+end function ${P}$ldperm
