@@ -208,13 +208,31 @@ verification after each merge, and reviews the code.
 
 See the table at the end of this file, which is updated as WPs land.
 
-| WP | Status |
-|----|--------|
-| 0  | done   |
-| A  | in progress |
-| B  | in progress |
-| C  | in progress |
-| D  | in progress |
-| E  | in progress |
-| F  | in progress |
-| G  | in progress |
+| WP | Status | Commit |
+|----|--------|--------|
+| 0  | done (4 pilots + infra + harness) | `4b77d2a` |
+| A  | done (5 files: memory & util) | `a4db167` |
+| B  | done (8 files: orderings & trees) | `d85fd14` |
+| C  | done (2 files: MC64) | `f7bab3d` |
+| D  | done (11 files: LU kernels) | `9ec9bcd` |
+| E  | done (13 files: drivers & solve) | `ebe0d11` |
+| F  | done (11 files: ILU & diagonal) | `e175345` |
+| G  | done (4 files: matrix I/O) | `1e0c470` |
+
+### Phase 1 verification summary
+
+All **58 / 58** shared and double-precision `SRC/` files are translated to Fortran:
+
+* `pixi run compare` (`port_tests/compare.sh`):
+  * `ctest` (build-f): **26/26 passed** (24 SuperLU CTest cases + `layout_check` + `fmt_check`)
+  * Output diff (`build-ref` vs `build-f`, both vendor OpenBLAS and internal CBLAS): **106/106 cases bit-identical (0 diffs)**
+* Double-only pure-Fortran build (`-Denable_single=OFF -Denable_complex=OFF -Denable_complex16=OFF -Denable_examples=OFF -Denable_fortran_impl=ON`): **0 C objects, 65 Fortran objects** in `libsuperlu.a`; 8/8 `ctest` passed.
+* Shared library build (`-DBUILD_SHARED_LIBS=ON`): **26/26 `ctest` passed**.
+* ASan + UBSan Debug build: **26/26 `ctest` passed** with zero sanitizer errors.
+* Single-core baseline benchmark (`OPENBLAS_NUM_THREADS=1 pixi run bench-compare`, unoptimized first-pass Fortran vs C):
+
+  | Grid | n | Factor C (s) | Factor F (s) | F/C | Solve C (s) | Solve F (s) | F/C |
+  |------|---|--------------|--------------|-----|-------------|-------------|-----|
+  | 100×100 | 10,000 | 0.01197 | 0.01267 | 1.06 | 0.0005 | 0.0005 | 1.00 |
+  | 200×200 | 40,000 | 0.07101 | 0.07279 | 1.03 | 0.0039 | 0.0032 | 0.82 |
+  | 400×400 | 160,000 | 0.44826 | 0.46186 | 1.03 | 0.0198 | 0.0194 | 0.98 |
