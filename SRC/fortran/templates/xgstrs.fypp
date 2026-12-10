@@ -1,0 +1,292 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+#:set SLU_DTYPE = 'SLU_' + P.upper()
+!> Translation of SRC/${P}$gstrs.c (precision template; phase 1 instantiates d).
+!>
+!> Defines ${P}$gstrs (solves A*X = B or A'*X = B using the LU factorization)
+!> and ${P}$print_soln (diagnostic print of the solution vector).
+
+subroutine ${P}$gstrs(trans, L, U, perm_c, perm_r, B, stat, info) &
+        bind(C, name="${P}$gstrs")
+    use iso_c_binding, only: c_int, c_int64_t, c_float, c_f_pointer
+    use superlu_config, only: SUPERLU_USE_VENDOR_BLAS
+    use superlu_kinds, only: ${K}$, int_t, blasint
+    use superlu_types, only: SuperMatrix, DNformat, SCformat, NCformat, &
+                             SuperLUStat_t, NOTRANS, SLU_TRANS => TRANS, CONJ, &
+                             SLU_SC, SLU_NC, SLU_DN, ${SLU_DTYPE}$, &
+                             SLU_TRLU, SLU_TRU, SLU_GE, SOLVE, NPHASES
+    use superlu_blas, only: ${P}$trsm, ${P}$gemm
+    use superlu_api, only: input_error, sp_${P}$trsv, ${P}$lsolve, ${P}$usolve, &
+                           ${P}$matvec
+    use superlu_libc, only: c_string
+    implicit none
+    integer(c_int), value :: trans
+    type(SuperMatrix), intent(in) :: L
+    type(SuperMatrix), intent(in) :: U
+    integer(c_int), intent(in) :: perm_c(0:*)
+    integer(c_int), intent(in) :: perm_r(0:*)
+    type(SuperMatrix), intent(inout) :: B
+    type(SuperLUStat_t), intent(inout) :: stat
+    integer(c_int), intent(out) :: info
+
+    type(DNformat), pointer :: Bstore
+    type(SCformat), pointer :: Lstore
+    type(NCformat), pointer :: Ustore
+    ${T}$, pointer, contiguous :: Bmat(:), Lval(:), Uval(:)
+    integer(c_int), pointer :: L_sup_to_col(:)
+    integer(int_t), pointer :: L_rowind(:), L_rowind_colptr(:), L_nzval_colptr(:)
+    integer(int_t), pointer :: U_colptr(:), U_rowind(:)
+    real(c_float), pointer :: ops(:)
+    ${T}$, allocatable :: work(:), soln(:)
+    ${T}$ :: alpha, beta
+    integer(c_int) :: fsupc, irow, jcol, ii, ret
+    integer(blasint) :: nrow, nsupr, nsupc, n, ldb, nrhs
+    integer(int_t) :: i, j, k, luptr, istart, iptr
+    integer(c_int64_t) :: rhs_off, work_off, b_size, w_size
+    real(c_float) :: solve_ops
+
+    alpha = 1.0_${K}$
+    beta = 1.0_${K}$
+
+    ! Test input parameters ...
+    info = 0
+    call c_f_pointer(B%Store, Bstore)
+    ldb = int(Bstore%lda, blasint)
+    nrhs = int(B%ncol, blasint)
+    if (trans /= NOTRANS .and. trans /= SLU_TRANS .and. trans /= CONJ) then
+        info = -1
+    else if (L%nrow /= L%ncol .or. L%nrow < 0 .or. &
+             L%Stype /= SLU_SC .or. L%Dtype /= ${SLU_DTYPE}$ .or. L%Mtype /= SLU_TRLU) then
+        info = -2
+    else if (U%nrow /= U%ncol .or. U%nrow < 0 .or. &
+             U%Stype /= SLU_NC .or. U%Dtype /= ${SLU_DTYPE}$ .or. U%Mtype /= SLU_TRU) then
+        info = -3
+    else if (ldb < max(0_int_t, L%nrow) .or. &
+             B%Stype /= SLU_DN .or. B%Dtype /= ${SLU_DTYPE}$ .or. B%Mtype /= SLU_GE) then
+        info = -6
+    end if
+    if (info /= 0) then
+        ii = -info
+        call input_error(c_string("${P}$gstrs"), ii)
+        return
+    end if
+
+    n = int(L%nrow, blasint)
+    w_size = int(n, c_int64_t) * int(nrhs, c_int64_t)
+    allocate(work(0:max(0_c_int64_t, w_size - 1)))
+    if (w_size > 0) work = 0.0_${K}$
+    allocate(soln(0:max(0_c_int64_t, int(n, c_int64_t) - 1)))
+
+    b_size = int(ldb, c_int64_t) * int(nrhs, c_int64_t)
+    call c_f_pointer(Bstore%nzval, Bmat, [max(1_c_int64_t, b_size)])
+    Bmat(0:) => Bmat
+
+    call c_f_pointer(L%Store, Lstore)
+    call c_f_pointer(Lstore%sup_to_col, L_sup_to_col, [Lstore%nsuper + 2])
+    L_sup_to_col(0:) => L_sup_to_col
+    call c_f_pointer(Lstore%rowind_colptr, L_rowind_colptr, [L%ncol + 1])
+    L_rowind_colptr(0:) => L_rowind_colptr
+    call c_f_pointer(Lstore%nzval_colptr, L_nzval_colptr, [L%ncol + 1])
+    L_nzval_colptr(0:) => L_nzval_colptr
+    call c_f_pointer(Lstore%rowind, L_rowind, [max(1_int_t, L_rowind_colptr(L%ncol))])
+    L_rowind(0:) => L_rowind
+    call c_f_pointer(Lstore%nzval, Lval, [max(1_int_t, L_nzval_colptr(L%ncol))])
+    Lval(0:) => Lval
+
+    call c_f_pointer(U%Store, Ustore)
+    call c_f_pointer(Ustore%colptr, U_colptr, [U%ncol + 1])
+    U_colptr(0:) => U_colptr
+    call c_f_pointer(Ustore%rowind, U_rowind, [max(1_int_t, Ustore%nnz)])
+    U_rowind(0:) => U_rowind
+    call c_f_pointer(Ustore%nzval, Uval, [max(1_int_t, Ustore%nnz)])
+    Uval(0:) => Uval
+
+    call c_f_pointer(stat%ops, ops, [NPHASES])
+    ops(0:) => ops
+    solve_ops = 0.0_c_float
+
+    if (trans == NOTRANS) then
+        ! Permute right hand sides to form Pr*B
+        do i = 0, nrhs - 1
+            rhs_off = int(i, c_int64_t) * int(ldb, c_int64_t)
+            do k = 0, n - 1
+                soln(perm_r(k)) = Bmat(rhs_off + k)
+            end do
+            do k = 0, n - 1
+                Bmat(rhs_off + k) = soln(k)
+            end do
+        end do
+
+        ! Forward solve PLy = Pb.
+        do k = 0, Lstore%nsuper
+            fsupc = L_sup_to_col(k)
+            istart = L_rowind_colptr(fsupc)
+            nsupr = int(L_rowind_colptr(fsupc + 1) - istart, blasint)
+            nsupc = int(L_sup_to_col(k + 1) - fsupc, blasint)
+            nrow = nsupr - nsupc
+
+            solve_ops = solve_ops + real(nsupc * (nsupc - 1) * nrhs, c_float)
+            solve_ops = solve_ops + real(2 * nrow * nsupc * nrhs, c_float)
+
+            if (nsupc == 1) then
+                do j = 0, nrhs - 1
+                    rhs_off = int(j, c_int64_t) * int(ldb, c_int64_t)
+                    luptr = L_nzval_colptr(fsupc)
+                    do iptr = istart + 1, L_rowind_colptr(fsupc + 1) - 1
+                        irow = int(L_rowind(iptr), c_int)
+                        luptr = luptr + 1
+                        Bmat(rhs_off + irow) = Bmat(rhs_off + irow) - &
+                            Bmat(rhs_off + fsupc) * Lval(luptr)
+                    end do
+                end do
+            else
+                luptr = L_nzval_colptr(fsupc)
+                if (SUPERLU_USE_VENDOR_BLAS) then
+                    call ${P}$trsm('L', 'L', 'N', 'U', nsupc, nrhs, alpha, &
+                                   Lval(luptr:), nsupr, Bmat(fsupc:), ldb)
+                    call ${P}$gemm('N', 'N', nrow, nrhs, nsupc, alpha, &
+                                   Lval(luptr + nsupc:), nsupr, Bmat(fsupc:), ldb, &
+                                   beta, work(0), n)
+                    do j = 0, nrhs - 1
+                        rhs_off = int(j, c_int64_t) * int(ldb, c_int64_t)
+                        work_off = int(j, c_int64_t) * int(n, c_int64_t)
+                        iptr = istart + nsupc
+                        do i = 0, nrow - 1
+                            irow = int(L_rowind(iptr), c_int)
+                            Bmat(rhs_off + irow) = Bmat(rhs_off + irow) - work(work_off + i)
+                            work(work_off + i) = 0.0_${K}$
+                            iptr = iptr + 1
+                        end do
+                    end do
+                else
+                    do j = 0, nrhs - 1
+                        rhs_off = int(j, c_int64_t) * int(ldb, c_int64_t)
+                        call ${P}$lsolve(int(nsupr, c_int), int(nsupc, c_int), &
+                                         Lval(luptr:), Bmat(rhs_off + fsupc:))
+                        call ${P}$matvec(int(nsupr, c_int), int(nrow, c_int), &
+                                         int(nsupc, c_int), Lval(luptr + nsupc:), &
+                                         Bmat(rhs_off + fsupc:), work(0))
+                        iptr = istart + nsupc
+                        do i = 0, nrow - 1
+                            irow = int(L_rowind(iptr), c_int)
+                            Bmat(rhs_off + irow) = Bmat(rhs_off + irow) - work(i)
+                            work(i) = 0.0_${K}$
+                            iptr = iptr + 1
+                        end do
+                    end do
+                end if
+            end if
+        end do
+
+        ! Back solve Ux = y.
+        do k = Lstore%nsuper, 0, -1
+            fsupc = L_sup_to_col(k)
+            istart = L_rowind_colptr(fsupc)
+            nsupr = int(L_rowind_colptr(fsupc + 1) - istart, blasint)
+            nsupc = int(L_sup_to_col(k + 1) - fsupc, blasint)
+            luptr = L_nzval_colptr(fsupc)
+
+            solve_ops = solve_ops + real(nsupc * (nsupc + 1) * nrhs, c_float)
+
+            if (nsupc == 1) then
+                rhs_off = 0
+                do j = 0, nrhs - 1
+                    Bmat(rhs_off + fsupc) = Bmat(rhs_off + fsupc) / Lval(luptr)
+                    rhs_off = rhs_off + int(ldb, c_int64_t)
+                end do
+            else
+                if (SUPERLU_USE_VENDOR_BLAS) then
+                    call ${P}$trsm('L', 'U', 'N', 'N', nsupc, nrhs, alpha, &
+                                   Lval(luptr:), nsupr, Bmat(fsupc:), ldb)
+                else
+                    do j = 0, nrhs - 1
+                        call ${P}$usolve(int(nsupr, c_int), int(nsupc, c_int), &
+                                         Lval(luptr:), &
+                                         Bmat(int(fsupc, c_int64_t) + int(j, c_int64_t) * int(ldb, c_int64_t):))
+                    end do
+                end if
+            end if
+
+            do j = 0, nrhs - 1
+                rhs_off = int(j, c_int64_t) * int(ldb, c_int64_t)
+                do jcol = fsupc, fsupc + int(nsupc, c_int) - 1
+                    solve_ops = solve_ops + real(2 * (U_colptr(jcol + 1) - U_colptr(jcol)), c_float)
+                    do i = U_colptr(jcol), U_colptr(jcol + 1) - 1
+                        irow = int(U_rowind(i), c_int)
+                        Bmat(rhs_off + irow) = Bmat(rhs_off + irow) - &
+                            Bmat(rhs_off + jcol) * Uval(i)
+                    end do
+                end do
+            end do
+        end do
+
+        ! Compute the final solution X := Pc*X.
+        do i = 0, nrhs - 1
+            rhs_off = int(i, c_int64_t) * int(ldb, c_int64_t)
+            do k = 0, n - 1
+                soln(k) = Bmat(rhs_off + perm_c(k))
+            end do
+            do k = 0, n - 1
+                Bmat(rhs_off + k) = soln(k)
+            end do
+        end do
+
+        ops(SOLVE) = solve_ops
+    else
+        ! Solve A'*X = B or CONJ(A)*X = B
+        ! Permute right hand sides to form Pc'*B.
+        do i = 0, nrhs - 1
+            rhs_off = int(i, c_int64_t) * int(ldb, c_int64_t)
+            do k = 0, n - 1
+                soln(perm_c(k)) = Bmat(rhs_off + k)
+            end do
+            do k = 0, n - 1
+                Bmat(rhs_off + k) = soln(k)
+            end do
+        end do
+
+        ops(SOLVE) = 0.0_c_float
+        do k = 0, nrhs - 1
+            rhs_off = int(k, c_int64_t) * int(ldb, c_int64_t)
+            ! Multiply by inv(U').
+            ret = sp_${P}$trsv(c_string("U"), c_string("T"), c_string("N"), &
+                               L, U, Bmat(rhs_off:), stat, info)
+            ! Multiply by inv(L').
+            ret = sp_${P}$trsv(c_string("L"), c_string("T"), c_string("U"), &
+                               L, U, Bmat(rhs_off:), stat, info)
+        end do
+
+        ! Compute the final solution X := Pr'*X (= inv(Pr)*X)
+        do i = 0, nrhs - 1
+            rhs_off = int(i, c_int64_t) * int(ldb, c_int64_t)
+            do k = 0, n - 1
+                soln(k) = Bmat(rhs_off + perm_r(k))
+            end do
+            do k = 0, n - 1
+                Bmat(rhs_off + k) = soln(k)
+            end do
+        end do
+    end if
+
+    deallocate(work)
+    deallocate(soln)
+end subroutine ${P}$gstrs
+
+
+!> Diagnostic print of the solution vector.
+subroutine ${P}$print_soln(n, nrhs, soln) bind(C, name="${P}$print_soln")
+    use iso_c_binding, only: c_int
+    use superlu_kinds, only: ${K}$, dp
+    use superlu_libc, only: slu_print, NL
+    use superlu_fmt, only: fmt_d, fmt_f
+    implicit none
+    integer(c_int), value :: n, nrhs
+    ${T}$, intent(in) :: soln(0:*)
+    integer(c_int) :: i
+
+    do i = 0, n - 1
+        call slu_print(achar(9) // fmt_d(i) // ": " // &
+                       fmt_f(real(soln(i), dp), 4) // NL)
+    end do
+end subroutine ${P}$print_soln

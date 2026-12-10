@@ -1,0 +1,397 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$sp_blas2.c (precision template; phase 1 instantiates d).
+!>
+!> Defines sp_${P}$trsv (sparse triangular solve) and sp_${P}$gemv (sparse
+!> matrix-vector multiply).
+
+!> sp_${P}$trsv solves A*x = b or A'*x = b where A is L or U from the LU factorization.
+function sp_${P}$trsv(uplo, trans, diag, L, U, x, stat, info) &
+        bind(C, name="sp_${P}$trsv") result(ret)
+    use iso_c_binding, only: c_char, c_int, c_float, c_f_pointer
+    use superlu_config, only: SUPERLU_USE_VENDOR_BLAS
+    use superlu_kinds, only: ${K}$, int_t, blasint
+    use superlu_types, only: SuperMatrix, SCformat, NCformat, SuperLUStat_t, &
+                             SOLVE, NPHASES
+    use superlu_blas, only: ${P}$trsv, ${P}$gemv
+    use superlu_api, only: input_error, ${P}$lsolve, ${P}$usolve, ${P}$matvec
+    use superlu_libc, only: c_string
+    implicit none
+    character(kind=c_char), intent(in) :: uplo(*)
+    character(kind=c_char), intent(in) :: trans(*)
+    character(kind=c_char), intent(in) :: diag(*)
+    type(SuperMatrix), intent(in) :: L
+    type(SuperMatrix), intent(in) :: U
+    ${T}$, intent(inout) :: x(0:*)
+    type(SuperLUStat_t), intent(inout) :: stat
+    integer(c_int), intent(out) :: info
+    integer(c_int) :: ret
+
+    type(SCformat), pointer :: Lstore
+    type(NCformat), pointer :: Ustore
+    ${T}$, pointer, contiguous :: Lval(:), Uval(:)
+    integer(c_int), pointer :: L_sup_to_col(:)
+    integer(int_t), pointer :: L_rowind(:), L_rowind_colptr(:), L_nzval_colptr(:)
+    integer(int_t), pointer :: U_colptr(:), U_rowind(:)
+    real(c_float), pointer :: ops(:)
+    integer(blasint) :: incx, incy, nrow, nsupr, nsupc
+    ${T}$ :: alpha, beta
+    integer(c_int) :: irow, jcol, fsupc, ii
+    integer(int_t) :: luptr, istart, i, k, iptr
+    ${T}$, allocatable :: work(:)
+    real(c_float) :: solve_ops
+
+    ret = 0
+    incx = 1_blasint
+    incy = 1_blasint
+    alpha = 1.0_${K}$
+    beta = 1.0_${K}$
+
+    ! Test the input parameters
+    info = 0
+    if (uplo(1) /= 'L' .and. uplo(1) /= 'U') then
+        info = -1
+    else if (trans(1) /= 'N' .and. trans(1) /= 'T' .and. trans(1) /= 'C') then
+        info = -2
+    else if (diag(1) /= 'U' .and. diag(1) /= 'N') then
+        info = -3
+    else if (L%nrow /= L%ncol .or. L%nrow < 0) then
+        info = -4
+    else if (U%nrow /= U%ncol .or. U%nrow < 0) then
+        info = -5
+    end if
+    if (info /= 0) then
+        ii = -info
+        call input_error(c_string("sp_${P}$trsv"), ii)
+        return
+    end if
+
+    call c_f_pointer(L%Store, Lstore)
+    call c_f_pointer(U%Store, Ustore)
+    call c_f_pointer(Lstore%sup_to_col, L_sup_to_col, [Lstore%nsuper + 2])
+    L_sup_to_col(0:) => L_sup_to_col
+    call c_f_pointer(Lstore%rowind_colptr, L_rowind_colptr, [L%ncol + 1])
+    L_rowind_colptr(0:) => L_rowind_colptr
+    call c_f_pointer(Lstore%nzval_colptr, L_nzval_colptr, [L%ncol + 1])
+    L_nzval_colptr(0:) => L_nzval_colptr
+    call c_f_pointer(Lstore%rowind, L_rowind, [max(1_int_t, L_rowind_colptr(L%ncol))])
+    L_rowind(0:) => L_rowind
+    call c_f_pointer(Lstore%nzval, Lval, [max(1_int_t, L_nzval_colptr(L%ncol))])
+    Lval(0:) => Lval
+
+    call c_f_pointer(Ustore%colptr, U_colptr, [U%ncol + 1])
+    U_colptr(0:) => U_colptr
+    call c_f_pointer(Ustore%rowind, U_rowind, [max(1_int_t, Ustore%nnz)])
+    U_rowind(0:) => U_rowind
+    call c_f_pointer(Ustore%nzval, Uval, [max(1_int_t, Ustore%nnz)])
+    Uval(0:) => Uval
+
+    solve_ops = 0.0_c_float
+    allocate(work(0:max(0_int_t, L%nrow - 1)))
+    if (L%nrow > 0) work = 0.0_${K}$
+
+    if (trans(1) == 'N') then
+        ! Form x := inv(A)*x.
+        if (uplo(1) == 'L') then
+            ! Form x := inv(L)*x
+            if (L%nrow == 0) then
+                deallocate(work)
+                return
+            end if
+
+            do k = 0, Lstore%nsuper
+                fsupc = L_sup_to_col(k)
+                istart = L_rowind_colptr(fsupc)
+                nsupr = int(L_rowind_colptr(fsupc + 1) - istart, blasint)
+                nsupc = int(L_sup_to_col(k + 1) - fsupc, blasint)
+                luptr = L_nzval_colptr(fsupc)
+                nrow = nsupr - nsupc
+
+                solve_ops = solve_ops + real(nsupc * (nsupc - 1), c_float)
+                solve_ops = solve_ops + real(2 * nrow * nsupc, c_float)
+
+                if (nsupc == 1) then
+                    do iptr = istart + 1, L_rowind_colptr(fsupc + 1) - 1
+                        irow = int(L_rowind(iptr), c_int)
+                        luptr = luptr + 1
+                        x(irow) = x(irow) - x(fsupc) * Lval(luptr)
+                    end do
+                else
+                    if (SUPERLU_USE_VENDOR_BLAS) then
+                        call ${P}$trsv('L', 'N', 'U', nsupc, Lval(luptr:), nsupr, &
+                                       x(fsupc), incx)
+                        call ${P}$gemv('N', nrow, nsupc, alpha, Lval(luptr + nsupc:), &
+                                       nsupr, x(fsupc), incx, beta, work(0), incy)
+                    else
+                        call ${P}$lsolve(int(nsupr, c_int), int(nsupc, c_int), &
+                                         Lval(luptr:), x(fsupc))
+                        call ${P}$matvec(int(nsupr, c_int), int(nsupr - nsupc, c_int), &
+                                         int(nsupc, c_int), Lval(luptr + nsupc:), &
+                                         x(fsupc), work(0))
+                    end if
+
+                    iptr = istart + nsupc
+                    do i = 0, nrow - 1
+                        irow = int(L_rowind(iptr), c_int)
+                        x(irow) = x(irow) - work(i)
+                        work(i) = 0.0_${K}$
+                        iptr = iptr + 1
+                    end do
+                end if
+            end do
+        else
+            ! Form x := inv(U)*x
+            if (U%nrow == 0) then
+                deallocate(work)
+                return
+            end if
+
+            do k = Lstore%nsuper, 0, -1
+                fsupc = L_sup_to_col(k)
+                nsupr = int(L_rowind_colptr(fsupc + 1) - L_rowind_colptr(fsupc), blasint)
+                nsupc = int(L_sup_to_col(k + 1) - fsupc, blasint)
+                luptr = L_nzval_colptr(fsupc)
+
+                solve_ops = solve_ops + real(nsupc * (nsupc + 1), c_float)
+
+                if (nsupc == 1) then
+                    x(fsupc) = x(fsupc) / Lval(luptr)
+                    do i = U_colptr(fsupc), U_colptr(fsupc + 1) - 1
+                        irow = int(U_rowind(i), c_int)
+                        x(irow) = x(irow) - x(fsupc) * Uval(i)
+                    end do
+                else
+                    if (SUPERLU_USE_VENDOR_BLAS) then
+                        call ${P}$trsv('U', 'N', 'N', nsupc, Lval(luptr:), nsupr, &
+                                       x(fsupc), incx)
+                    else
+                        call ${P}$usolve(int(nsupr, c_int), int(nsupc, c_int), &
+                                         Lval(luptr:), x(fsupc))
+                    end if
+
+                    do jcol = fsupc, L_sup_to_col(k + 1) - 1
+                        solve_ops = solve_ops + real(2 * (U_colptr(jcol + 1) - U_colptr(jcol)), c_float)
+                        do i = U_colptr(jcol), U_colptr(jcol + 1) - 1
+                            irow = int(U_rowind(i), c_int)
+                            x(irow) = x(irow) - x(jcol) * Uval(i)
+                        end do
+                    end do
+                end if
+            end do
+        end if
+    else
+        ! Form x := inv(A')*x
+        if (uplo(1) == 'L') then
+            ! Form x := inv(L')*x
+            if (L%nrow == 0) then
+                deallocate(work)
+                return
+            end if
+
+            do k = Lstore%nsuper, 0, -1
+                fsupc = L_sup_to_col(k)
+                istart = L_rowind_colptr(fsupc)
+                nsupr = int(L_rowind_colptr(fsupc + 1) - istart, blasint)
+                nsupc = int(L_sup_to_col(k + 1) - fsupc, blasint)
+                luptr = L_nzval_colptr(fsupc)
+
+                solve_ops = solve_ops + real(2 * (nsupr - nsupc) * nsupc, c_float)
+
+                do jcol = fsupc, L_sup_to_col(k + 1) - 1
+                    iptr = istart + nsupc
+                    do i = L_nzval_colptr(jcol) + nsupc, L_nzval_colptr(jcol + 1) - 1
+                        irow = int(L_rowind(iptr), c_int)
+                        x(jcol) = x(jcol) - x(irow) * Lval(i)
+                        iptr = iptr + 1
+                    end do
+                end do
+
+                if (nsupc > 1) then
+                    solve_ops = solve_ops + real(nsupc * (nsupc - 1), c_float)
+                    call ${P}$trsv('L', 'T', 'U', nsupc, Lval(luptr:), nsupr, &
+                                   x(fsupc), incx)
+                end if
+            end do
+        else
+            ! Form x := inv(U')*x
+            if (U%nrow == 0) then
+                deallocate(work)
+                return
+            end if
+
+            do k = 0, Lstore%nsuper
+                fsupc = L_sup_to_col(k)
+                nsupr = int(L_rowind_colptr(fsupc + 1) - L_rowind_colptr(fsupc), blasint)
+                nsupc = int(L_sup_to_col(k + 1) - fsupc, blasint)
+                luptr = L_nzval_colptr(fsupc)
+
+                do jcol = fsupc, L_sup_to_col(k + 1) - 1
+                    solve_ops = solve_ops + real(2 * (U_colptr(jcol + 1) - U_colptr(jcol)), c_float)
+                    do i = U_colptr(jcol), U_colptr(jcol + 1) - 1
+                        irow = int(U_rowind(i), c_int)
+                        x(jcol) = x(jcol) - x(irow) * Uval(i)
+                    end do
+                end do
+
+                solve_ops = solve_ops + real(nsupc * (nsupc + 1), c_float)
+
+                if (nsupc == 1) then
+                    x(fsupc) = x(fsupc) / Lval(luptr)
+                else
+                    call ${P}$trsv('U', 'T', 'N', nsupc, Lval(luptr:), nsupr, &
+                                   x(fsupc), incx)
+                end if
+            end do
+        end if
+    end if
+
+    call c_f_pointer(stat%ops, ops, [NPHASES])
+    ops(0:) => ops
+    ops(SOLVE) = ops(SOLVE) + solve_ops
+    deallocate(work)
+end function sp_${P}$trsv
+
+
+!> sp_${P}$gemv performs y := alpha*A*x + beta*y or y := alpha*A'*x + beta*y.
+function sp_${P}$gemv(trans, alpha, A, x, incx, beta, y, incy) &
+        bind(C, name="sp_${P}$gemv") result(ret)
+    use iso_c_binding, only: c_char, c_int, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: SuperMatrix, NCformat
+    use superlu_api, only: input_error, superlu_abort_and_exit
+    use superlu_libc, only: c_string, NL
+    implicit none
+    character(kind=c_char), intent(in) :: trans(*)
+    ${T}$, value :: alpha
+    type(SuperMatrix), intent(in) :: A
+    ${T}$, intent(in) :: x(0:*)
+    integer(c_int), value :: incx
+    ${T}$, value :: beta
+    ${T}$, intent(inout) :: y(0:*)
+    integer(c_int), value :: incy
+    integer(c_int) :: ret
+
+    type(NCformat), pointer :: Astore
+    ${T}$, pointer :: Aval(:)
+    integer(int_t), pointer :: colptr(:), rowind(:)
+    integer(c_int) :: info, lenx, leny, iy, jx, jy, kx, ky, irow
+    integer(int_t) :: i, j
+    ${T}$ :: temp
+    logical :: notran
+
+    ret = 0
+    notran = (trans(1) == 'N' .or. trans(1) == 'n')
+    call c_f_pointer(A%Store, Astore)
+    call c_f_pointer(Astore%colptr, colptr, [A%ncol + 1])
+    colptr(0:) => colptr
+    call c_f_pointer(Astore%rowind, rowind, [max(1_int_t, Astore%nnz)])
+    rowind(0:) => rowind
+    call c_f_pointer(Astore%nzval, Aval, [max(1_int_t, Astore%nnz)])
+    Aval(0:) => Aval
+
+    ! Test the input parameters
+    info = 0
+    if (.not. notran .and. trans(1) /= 'T' .and. trans(1) /= 'C') then
+        info = 1
+    else if (A%nrow < 0 .or. A%ncol < 0) then
+        info = 3
+    else if (incx == 0) then
+        info = 5
+    else if (incy == 0) then
+        info = 8
+    end if
+    if (info /= 0) then
+        call input_error(c_string("sp_${P}$gemv "), info)
+        return
+    end if
+
+    ! Quick return if possible.
+    if (A%nrow == 0 .or. A%ncol == 0 .or. (alpha == 0.0_${K}$ .and. beta == 1.0_${K}$)) then
+        return
+    end if
+
+    ! Set LENX and LENY and start points in X and Y.
+    if (trans(1) == 'N') then
+        lenx = int(A%ncol, c_int)
+        leny = int(A%nrow, c_int)
+    else
+        lenx = int(A%nrow, c_int)
+        leny = int(A%ncol, c_int)
+    end if
+    if (incx > 0) then
+        kx = 0
+    else
+        kx = -(lenx - 1) * incx
+    end if
+    if (incy > 0) then
+        ky = 0
+    else
+        ky = -(leny - 1) * incy
+    end if
+
+    ! First form y := beta*y.
+    if (beta /= 1.0_${K}$) then
+        if (incy == 1) then
+            if (beta == 0.0_${K}$) then
+                do i = 0, leny - 1
+                    y(i) = 0.0_${K}$
+                end do
+            else
+                do i = 0, leny - 1
+                    y(i) = beta * y(i)
+                end do
+            end if
+        else
+            iy = ky
+            if (beta == 0.0_${K}$) then
+                do i = 0, leny - 1
+                    y(iy) = 0.0_${K}$
+                    iy = iy + incy
+                end do
+            else
+                do i = 0, leny - 1
+                    y(iy) = beta * y(iy)
+                    iy = iy + incy
+                end do
+            end if
+        end if
+    end if
+
+    if (alpha == 0.0_${K}$) return
+
+    if (notran) then
+        ! Form y := alpha*A*x + y.
+        jx = kx
+        if (incy == 1) then
+            do j = 0, A%ncol - 1
+                if (x(jx) /= 0.0_${K}$) then
+                    temp = alpha * x(jx)
+                    do i = colptr(j), colptr(j + 1) - 1
+                        irow = int(rowind(i), c_int)
+                        y(irow) = y(irow) + temp * Aval(i)
+                    end do
+                end if
+                jx = jx + incx
+            end do
+        else
+            call superlu_abort_and_exit(c_string("Not implemented." // NL))
+        end if
+    else
+        ! Form y := alpha*A'*x + y.
+        jy = ky
+        if (incx == 1) then
+            do j = 0, A%ncol - 1
+                temp = 0.0_${K}$
+                do i = colptr(j), colptr(j + 1) - 1
+                    irow = int(rowind(i), c_int)
+                    temp = temp + Aval(i) * x(irow)
+                end do
+                y(jy) = y(jy) + alpha * temp
+                jy = jy + incy
+            end do
+        else
+            call superlu_abort_and_exit(c_string("Not implemented." // NL))
+        end if
+    end if
+end function sp_${P}$gemv

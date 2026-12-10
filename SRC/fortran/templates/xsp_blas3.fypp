@@ -1,0 +1,31 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$sp_blas3.c (precision template; phase 1 instantiates d).
+!>
+!> sp_${P}$gemm performs C := alpha*op(A)*op(B) + beta*C by column-wise calls
+!> to sp_${P}$gemv.
+function sp_${P}$gemm(transa, transb, m, n, k, alpha, A, b, ldb, beta, c, ldc) &
+        bind(C, name="sp_${P}$gemm") result(ret)
+    use iso_c_binding, only: c_char, c_int
+    use superlu_kinds, only: ${K}$
+    use superlu_types, only: SuperMatrix
+    use superlu_api, only: sp_${P}$gemv
+    implicit none
+    character(kind=c_char), intent(in) :: transa(*)
+    character(kind=c_char), intent(in) :: transb(*)
+    integer(c_int), value :: m, n, k, ldb, ldc
+    ${T}$, value :: alpha, beta
+    type(SuperMatrix), intent(in) :: A
+    ${T}$, intent(in) :: b(0:*)
+    ${T}$, intent(inout) :: c(0:*)
+    integer(c_int) :: ret
+
+    integer(c_int), parameter :: incx = 1, incy = 1
+    integer(c_int) :: j, ierr
+
+    do j = 0, n - 1
+        ierr = sp_${P}$gemv(transa, alpha, A, b(ldb * j), incx, beta, c(ldc * j), incy)
+    end do
+    ret = 0
+end function sp_${P}$gemm

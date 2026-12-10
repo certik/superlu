@@ -1,0 +1,44 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$GetDiagU.c (precision template; phase 1 instantiates d).
+!>
+!> ${P}$GetDiagU extracts the main diagonal of matrix U of the LU factorization.
+!> The diagonal blocks of L and U are stored in L (Stype = SLU_SC).
+subroutine ${P}$GetDiagU(L, diagU) bind(C, name="${P}$GetDiagU")
+    use iso_c_binding, only: c_int, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: SuperMatrix, SCformat
+    implicit none
+    type(SuperMatrix), intent(in) :: L
+    ${T}$, intent(out) :: diagU(0:*)
+
+    type(SCformat), pointer :: Lstore
+    ${T}$, pointer :: Lval(:)
+    integer(c_int), pointer :: sup_to_col(:)
+    integer(int_t), pointer :: rowind_colptr(:), nzval_colptr(:)
+    integer(int_t) :: i, k, nsupers, fsupc, nsupr, nsupc, luptr
+
+    call c_f_pointer(L%Store, Lstore)
+    nsupers = Lstore%nsuper + 1
+    call c_f_pointer(Lstore%sup_to_col, sup_to_col, [nsupers + 1])
+    sup_to_col(0:) => sup_to_col
+    call c_f_pointer(Lstore%rowind_colptr, rowind_colptr, [L%ncol + 1])
+    rowind_colptr(0:) => rowind_colptr
+    call c_f_pointer(Lstore%nzval_colptr, nzval_colptr, [L%ncol + 1])
+    nzval_colptr(0:) => nzval_colptr
+    call c_f_pointer(Lstore%nzval, Lval, [max(1_int_t, nzval_colptr(L%ncol))])
+    Lval(0:) => Lval
+
+    do k = 0, nsupers - 1
+        fsupc = sup_to_col(k)
+        nsupc = sup_to_col(k + 1) - fsupc
+        nsupr = rowind_colptr(fsupc + 1) - rowind_colptr(fsupc)
+        luptr = nzval_colptr(fsupc)
+
+        do i = 0, nsupc - 1
+            diagU(fsupc + i) = Lval(luptr)
+            luptr = luptr + nsupr + 1
+        end do
+    end do
+end subroutine ${P}$GetDiagU

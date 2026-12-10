@@ -1,0 +1,98 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+#:set SLU_DTYPE = 'SLU_' + P.upper()
+!> Translation of SRC/${P}$gscon.c (precision template; phase 1 instantiates d).
+!>
+!> ${P}$gscon estimates the reciprocal of the condition number of a general
+!> matrix A in the 1-norm or infinity-norm using the LU factorization from
+!> ${P}$gstrf (modified from LAPACK DGECON).
+subroutine ${P}$gscon(norm, L, U, anorm, rcond, stat, info) bind(C, name="${P}$gscon")
+    use iso_c_binding, only: c_char, c_int
+    use superlu_kinds, only: ${K}$
+    use superlu_types, only: SuperMatrix, SuperLUStat_t, SLU_SC, SLU_NC, &
+                             ${SLU_DTYPE}$, SLU_TRLU, SLU_TRU
+    use superlu_api, only: ${P}$lacon2_, sp_${P}$trsv, input_error
+    use superlu_libc, only: c_string
+    implicit none
+    character(kind=c_char), intent(in) :: norm(*)
+    type(SuperMatrix), intent(in) :: L
+    type(SuperMatrix), intent(in) :: U
+    real(${K}$), value :: anorm
+    real(${K}$), intent(out) :: rcond
+    type(SuperLUStat_t), intent(inout) :: stat
+    integer(c_int), intent(out) :: info
+
+    integer(c_int) :: kase, kase1, ii, nrow, ret
+    logical :: onenrm
+    real(${K}$) :: ainvnm
+    ${T}$, allocatable :: work(:)
+    integer(c_int), allocatable :: iwork(:)
+    integer(c_int) :: isave(0:2)
+
+    ! Test the input parameters.
+    info = 0
+    onenrm = (norm(1) == '1' .or. norm(1) == 'O')
+    if (.not. onenrm .and. norm(1) /= 'I') then
+        info = -1
+    else if (L%nrow < 0 .or. L%nrow /= L%ncol .or. &
+             L%Stype /= SLU_SC .or. L%Dtype /= ${SLU_DTYPE}$ .or. L%Mtype /= SLU_TRLU) then
+        info = -2
+    else if (U%nrow < 0 .or. U%nrow /= U%ncol .or. &
+             U%Stype /= SLU_NC .or. U%Dtype /= ${SLU_DTYPE}$ .or. U%Mtype /= SLU_TRU) then
+        info = -3
+    end if
+    if (info /= 0) then
+        ii = -info
+        call input_error(c_string("${P}$gscon"), ii)
+        return
+    end if
+
+    ! Quick return if possible
+    rcond = 0.0_${K}$
+    if (L%nrow == 0 .or. U%nrow == 0) then
+        rcond = 1.0_${K}$
+        return
+    end if
+
+    nrow = int(L%nrow, c_int)
+    allocate(work(0:3*nrow - 1))
+    work = 0.0_${K}$
+    allocate(iwork(0:nrow - 1))
+
+    ! Estimate the norm of inv(A).
+    ainvnm = 0.0_${K}$
+    if (onenrm) then
+        kase1 = 1
+    else
+        kase1 = 2
+    end if
+    kase = 0
+
+    do
+        ret = ${P}$lacon2_(nrow, work(nrow), work(0), iwork(0), ainvnm, kase, isave)
+        if (kase == 0) exit
+
+        if (kase == kase1) then
+            ! Multiply by inv(L).
+            ret = sp_${P}$trsv(c_string("L"), c_string("No trans"), c_string("Unit"), &
+                               L, U, work(0), stat, info)
+            ! Multiply by inv(U).
+            ret = sp_${P}$trsv(c_string("U"), c_string("No trans"), c_string("Non-unit"), &
+                               L, U, work(0), stat, info)
+        else
+            ! Multiply by inv(U').
+            ret = sp_${P}$trsv(c_string("U"), c_string("Transpose"), c_string("Non-unit"), &
+                               L, U, work(0), stat, info)
+            ! Multiply by inv(L').
+            ret = sp_${P}$trsv(c_string("L"), c_string("Transpose"), c_string("Unit"), &
+                               L, U, work(0), stat, info)
+        end if
+    end do
+
+    ! Compute the estimate of the reciprocal condition number.
+    if (ainvnm /= 0.0_${K}$) rcond = (1.0_${K}$ / ainvnm) / anorm
+
+    deallocate(work)
+    deallocate(iwork)
+end subroutine ${P}$gscon

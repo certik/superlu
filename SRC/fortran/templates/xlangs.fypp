@@ -1,0 +1,77 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$langs.c (precision template; phase 1 instantiates d).
+!>
+!> ${P}$langs returns the value of the one norm, infinity norm, or max-abs
+!> element of a sparse matrix A (modified from LAPACK DLANGE).
+function ${P}$langs(norm, A) bind(C, name="${P}$langs") result(val)
+    use iso_c_binding, only: c_char, c_int, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: SuperMatrix, NCformat
+    use superlu_api, only: superlu_abort_and_exit
+    use superlu_libc, only: c_string, NL
+    implicit none
+    character(kind=c_char), intent(in) :: norm(*)
+    type(SuperMatrix), intent(in) :: A
+    real(${K}$) :: val
+
+    type(NCformat), pointer :: Astore
+    ${T}$, pointer :: Aval(:)
+    integer(int_t), pointer :: colptr(:), rowind(:)
+    integer(int_t) :: i, j, irow
+    real(${K}$) :: s
+    real(${K}$), allocatable :: rwork(:)
+    character(kind=c_char) :: cnorm
+
+    call c_f_pointer(A%Store, Astore)
+    call c_f_pointer(Astore%colptr, colptr, [A%ncol + 1])
+    colptr(0:) => colptr
+    call c_f_pointer(Astore%rowind, rowind, [max(1_int_t, Astore%nnz)])
+    rowind(0:) => rowind
+    call c_f_pointer(Astore%nzval, Aval, [max(1_int_t, Astore%nnz)])
+    Aval(0:) => Aval
+
+    val = 0.0_${K}$
+    cnorm = norm(1)
+
+    if (min(A%nrow, A%ncol) == 0) then
+        ! Quick return: val = 0.0
+    else if (cnorm == 'M') then
+        ! Find max(abs(A(i,j))).
+        do j = 0, A%ncol - 1
+            do i = colptr(j), colptr(j + 1) - 1
+                val = max(val, abs(Aval(i)))
+            end do
+        end do
+    else if (cnorm == 'O' .or. cnorm == '1') then
+        ! Find norm1(A).
+        do j = 0, A%ncol - 1
+            s = 0.0_${K}$
+            do i = colptr(j), colptr(j + 1) - 1
+                s = s + abs(Aval(i))
+            end do
+            val = max(val, s)
+        end do
+    else if (cnorm == 'I') then
+        ! Find normI(A).
+        allocate(rwork(0:A%nrow - 1))
+        do i = 0, A%nrow - 1
+            rwork(i) = 0.0_${K}$
+        end do
+        do j = 0, A%ncol - 1
+            do i = colptr(j), colptr(j + 1) - 1
+                irow = rowind(i)
+                rwork(irow) = rwork(irow) + abs(Aval(i))
+            end do
+        end do
+        do i = 0, A%nrow - 1
+            val = max(val, rwork(i))
+        end do
+        deallocate(rwork)
+    else if (cnorm == 'F' .or. cnorm == 'E') then
+        call superlu_abort_and_exit(c_string("Not implemented." // NL))
+    else
+        call superlu_abort_and_exit(c_string("Illegal norm specified." // NL))
+    end if
+end function ${P}$langs

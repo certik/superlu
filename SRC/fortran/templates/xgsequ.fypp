@@ -1,0 +1,140 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+#:set RMACH = 'smach' if K == 'sp' else 'dmach'
+#:set SLU_DTYPE = 'SLU_' + P.upper()
+!> Translation of SRC/${P}$gsequ.c (precision template; phase 1 instantiates d).
+!>
+!> ${P}$gsequ computes row and column scalings intended to equilibrate an
+!> M-by-N sparse matrix A and reduce its condition number (modified from LAPACK DGEEQU).
+subroutine ${P}$gsequ(A, r, c, rowcnd, colcnd, amax, info) bind(C, name="${P}$gsequ")
+    use iso_c_binding, only: c_int, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: SuperMatrix, NCformat, SLU_NC, ${SLU_DTYPE}$, SLU_GE
+    use superlu_api, only: ${RMACH}$, input_error
+    use superlu_libc, only: c_string
+    implicit none
+    type(SuperMatrix), intent(in) :: A
+    real(${K}$), intent(out) :: r(0:*)
+    real(${K}$), intent(out) :: c(0:*)
+    real(${K}$), intent(out) :: rowcnd
+    real(${K}$), intent(out) :: colcnd
+    real(${K}$), intent(out) :: amax
+    integer(c_int), intent(out) :: info
+
+    type(NCformat), pointer :: Astore
+    ${T}$, pointer :: Aval(:)
+    integer(int_t), pointer :: colptr(:), rowind(:)
+    integer(int_t) :: i, j
+    integer(c_int) :: irow, ii
+    real(${K}$) :: rcmin, rcmax, bignum, smlnum
+
+    ! Test the input parameters.
+    info = 0
+    if (A%nrow < 0 .or. A%ncol < 0 .or. &
+        A%Stype /= SLU_NC .or. A%Dtype /= ${SLU_DTYPE}$ .or. A%Mtype /= SLU_GE) then
+        info = -1
+    end if
+    if (info /= 0) then
+        ii = -info
+        call input_error(c_string("${P}$gsequ"), ii)
+        return
+    end if
+
+    ! Quick return if possible
+    if (A%nrow == 0 .or. A%ncol == 0) then
+        rowcnd = 1.0_${K}$
+        colcnd = 1.0_${K}$
+        amax = 0.0_${K}$
+        return
+    end if
+
+    call c_f_pointer(A%Store, Astore)
+    call c_f_pointer(Astore%colptr, colptr, [A%ncol + 1])
+    colptr(0:) => colptr
+    call c_f_pointer(Astore%rowind, rowind, [max(1_int_t, Astore%nnz)])
+    rowind(0:) => rowind
+    call c_f_pointer(Astore%nzval, Aval, [max(1_int_t, Astore%nnz)])
+    Aval(0:) => Aval
+
+    ! Get machine constants.
+    smlnum = ${RMACH}$(c_string("S"))
+    bignum = 1.0_${K}$ / smlnum
+
+    ! Compute row scale factors.
+    do i = 0, A%nrow - 1
+        r(i) = 0.0_${K}$
+    end do
+
+    ! Find the maximum element in each row.
+    do j = 0, A%ncol - 1
+        do i = colptr(j), colptr(j + 1) - 1
+            irow = int(rowind(i), c_int)
+            r(irow) = max(r(irow), abs(Aval(i)))
+        end do
+    end do
+
+    ! Find the maximum and minimum scale factors.
+    rcmin = bignum
+    rcmax = 0.0_${K}$
+    do i = 0, A%nrow - 1
+        rcmax = max(rcmax, r(i))
+        rcmin = min(rcmin, r(i))
+    end do
+    amax = rcmax
+
+    if (rcmin == 0.0_${K}$) then
+        ! Find the first zero scale factor and return an error code.
+        do i = 0, A%nrow - 1
+            if (r(i) == 0.0_${K}$) then
+                info = int(i + 1, c_int)
+                return
+            end if
+        end do
+    else
+        ! Invert the scale factors.
+        do i = 0, A%nrow - 1
+            r(i) = 1.0_${K}$ / min(max(r(i), smlnum), bignum)
+        end do
+        ! Compute ROWCND = min(R(I)) / max(R(I))
+        rowcnd = max(rcmin, smlnum) / min(rcmax, bignum)
+    end if
+
+    ! Compute column scale factors.
+    do j = 0, A%ncol - 1
+        c(j) = 0.0_${K}$
+    end do
+
+    ! Find the maximum element in each column, assuming the row scalings computed above.
+    do j = 0, A%ncol - 1
+        do i = colptr(j), colptr(j + 1) - 1
+            irow = int(rowind(i), c_int)
+            c(j) = max(c(j), abs(Aval(i)) * r(irow))
+        end do
+    end do
+
+    ! Find the maximum and minimum scale factors.
+    rcmin = bignum
+    rcmax = 0.0_${K}$
+    do j = 0, A%ncol - 1
+        rcmax = max(rcmax, c(j))
+        rcmin = min(rcmin, c(j))
+    end do
+
+    if (rcmin == 0.0_${K}$) then
+        ! Find the first zero scale factor and return an error code.
+        do j = 0, A%ncol - 1
+            if (c(j) == 0.0_${K}$) then
+                info = int(A%nrow + j + 1, c_int)
+                return
+            end if
+        end do
+    else
+        ! Invert the scale factors.
+        do j = 0, A%ncol - 1
+            c(j) = 1.0_${K}$ / min(max(c(j), smlnum), bignum)
+        end do
+        ! Compute COLCND = min(C(J)) / max(C(J))
+        colcnd = max(rcmin, smlnum) / min(rcmax, bignum)
+    end if
+end subroutine ${P}$gsequ

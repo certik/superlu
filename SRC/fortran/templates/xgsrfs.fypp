@@ -1,0 +1,331 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+#:set RMACH = 'smach' if K == 'sp' else 'dmach'
+#:set SLU_DTYPE = 'SLU_' + P.upper()
+!> Translation of SRC/${P}$gsrfs.c (precision template; phase 1 instantiates d).
+!>
+!> ${P}$gsrfs improves the computed solution to a system of linear equations and
+!> provides forward error bounds and backward error estimates (modified from
+!> LAPACK DGERFS).
+subroutine ${P}$gsrfs(trans, A, L, U, perm_c, perm_r, equed, R, C, B, X, &
+                      ferr, berr, stat, info) bind(C, name="${P}$gsrfs")
+    use iso_c_binding, only: c_char, c_int, c_int64_t, c_null_char, &
+                             c_f_pointer, c_loc
+    use superlu_kinds, only: ${K}$, int_t, blasint
+    use superlu_types, only: SuperMatrix, NCformat, DNformat, SuperLUStat_t, &
+                             NOTRANS, SLU_TRANS => TRANS, CONJ, SLU_NC, SLU_SC, SLU_DN, &
+                             ${SLU_DTYPE}$, SLU_GE, SLU_TRLU, SLU_TRU
+    use superlu_blas, only: ${P}$copy, ${P}$axpy
+    use superlu_api, only: input_error, ${RMACH}$, sp_${P}$gemv, ${P}$gstrs, &
+                           ${P}$lacon2_
+    use superlu_libc, only: c_string
+    implicit none
+    integer(c_int), value :: trans
+    type(SuperMatrix), intent(in) :: A
+    type(SuperMatrix), intent(in) :: L
+    type(SuperMatrix), intent(in) :: U
+    integer(c_int), intent(in) :: perm_c(0:*)
+    integer(c_int), intent(in) :: perm_r(0:*)
+    character(kind=c_char), intent(in) :: equed(*)
+    real(${K}$), intent(in) :: R(0:*)
+    real(${K}$), intent(in) :: C(0:*)
+    type(SuperMatrix), intent(in) :: B
+    type(SuperMatrix), intent(inout) :: X
+    real(${K}$), intent(out) :: ferr(0:*)
+    real(${K}$), intent(out) :: berr(0:*)
+    type(SuperLUStat_t), intent(inout) :: stat
+    integer(c_int), intent(out) :: info
+
+    integer(c_int), parameter :: ITMAX = 5
+    integer(blasint) :: ione, nrow
+    ${T}$ :: ndone, done
+    type(NCformat), pointer :: Astore
+    ${T}$, pointer :: Aval(:)
+    integer(int_t), pointer :: A_colptr(:), A_rowind(:)
+    type(SuperMatrix) :: Bjcol
+    type(DNformat), pointer :: Bstore, Xstore
+    type(DNformat), target :: Bjcol_store
+    ${T}$, pointer, contiguous :: Bmat(:), Xmat(:)
+    integer(c_int) :: kase, i, j, k, irow, nz, count, ldb, ldx, nrhs
+    integer(c_int) :: transt, ii, nrow_int, ret
+    integer(int_t) :: ii_t
+    integer(c_int64_t) :: b_off, x_off
+    logical :: notran, rowequ, colequ
+    real(${K}$) :: safe1, safe2, s, xk, lstres, eps, safmin
+    character(kind=c_char) :: transc(2)
+    ${T}$, allocatable, target :: work(:)
+    real(${K}$), allocatable :: rwork(:)
+    integer(c_int), allocatable :: iwork(:)
+    integer(c_int) :: isave(0:2)
+
+    ione = 1_blasint
+    nrow = int(A%nrow, blasint)
+    ndone = -1.0_${K}$
+    done = 1.0_${K}$
+
+    call c_f_pointer(A%Store, Astore)
+    call c_f_pointer(B%Store, Bstore)
+    call c_f_pointer(X%Store, Xstore)
+    ldb = int(Bstore%lda, c_int)
+    ldx = int(Xstore%lda, c_int)
+    nrhs = int(B%ncol, c_int)
+
+    ! Test the input parameters
+    info = 0
+    notran = (trans == NOTRANS)
+    if (.not. notran .and. trans /= SLU_TRANS .and. trans /= CONJ) then
+        info = -1
+    else if (A%nrow /= A%ncol .or. A%nrow < 0 .or. &
+             A%Stype /= SLU_NC .or. A%Dtype /= ${SLU_DTYPE}$ .or. A%Mtype /= SLU_GE) then
+        info = -2
+    else if (L%nrow /= L%ncol .or. L%nrow < 0 .or. &
+             L%Stype /= SLU_SC .or. L%Dtype /= ${SLU_DTYPE}$ .or. L%Mtype /= SLU_TRLU) then
+        info = -3
+    else if (U%nrow /= U%ncol .or. U%nrow < 0 .or. &
+             U%Stype /= SLU_NC .or. U%Dtype /= ${SLU_DTYPE}$ .or. U%Mtype /= SLU_TRU) then
+        info = -4
+    else if (ldb < max(0_int_t, A%nrow) .or. &
+             B%Stype /= SLU_DN .or. B%Dtype /= ${SLU_DTYPE}$ .or. B%Mtype /= SLU_GE) then
+        info = -10
+    else if (ldx < max(0_int_t, A%nrow) .or. &
+             X%Stype /= SLU_DN .or. X%Dtype /= ${SLU_DTYPE}$ .or. X%Mtype /= SLU_GE) then
+        info = -11
+    end if
+    if (info /= 0) then
+        ii = -info
+        call input_error(c_string("${P}$gsrfs"), ii)
+        return
+    end if
+
+    ! Quick return if possible
+    if (A%nrow == 0 .or. nrhs == 0) then
+        do j = 0, nrhs - 1
+            ferr(j) = 0.0_${K}$
+            berr(j) = 0.0_${K}$
+        end do
+        return
+    end if
+
+    call c_f_pointer(Astore%colptr, A_colptr, [A%ncol + 1])
+    A_colptr(0:) => A_colptr
+    call c_f_pointer(Astore%rowind, A_rowind, [max(1_int_t, Astore%nnz)])
+    A_rowind(0:) => A_rowind
+    call c_f_pointer(Astore%nzval, Aval, [max(1_int_t, Astore%nnz)])
+    Aval(0:) => Aval
+
+    call c_f_pointer(Bstore%nzval, Bmat, [max(1_c_int64_t, int(ldb, c_int64_t) * int(nrhs, c_int64_t))])
+    Bmat(0:) => Bmat
+    call c_f_pointer(Xstore%nzval, Xmat, [max(1_c_int64_t, int(ldx, c_int64_t) * int(nrhs, c_int64_t))])
+    Xmat(0:) => Xmat
+
+    rowequ = (equed(1) == 'R' .or. equed(1) == 'B')
+    colequ = (equed(1) == 'C' .or. equed(1) == 'B')
+
+    ! Allocate working space
+    allocate(work(0:2*A%nrow - 1))
+    allocate(rwork(0:A%nrow - 1))
+    allocate(iwork(0:2*A%nrow - 1))
+
+    transc(2) = c_null_char
+    if (notran) then
+        transc(1) = 'N'
+        transt = SLU_TRANS
+    else if (trans == SLU_TRANS) then
+        transc(1) = 'T'
+        transt = NOTRANS
+    else if (trans == CONJ) then
+        transc(1) = 'C'
+        transt = NOTRANS
+    end if
+
+    ! NZ = maximum number of nonzero elements in each row of A, plus 1
+    nz     = int(A%ncol, c_int) + 1
+    eps    = ${RMACH}$(c_string("Epsilon"))
+    safmin = ${RMACH}$(c_string("Safe minimum"))
+
+    safe1  = real(nz, ${K}$) * safmin
+    safe2  = safe1 / eps
+
+    ! Compute the number of nonzeros in each row (or column) of A
+    do i = 0, int(A%nrow, c_int) - 1
+        iwork(i) = 0
+    end do
+    if (notran) then
+        do k = 0, int(A%ncol, c_int) - 1
+            do ii_t = A_colptr(k), A_colptr(k + 1) - 1
+                iwork(A_rowind(ii_t)) = iwork(A_rowind(ii_t)) + 1
+            end do
+        end do
+    else
+        do k = 0, int(A%ncol, c_int) - 1
+            iwork(k) = int(A_colptr(k + 1) - A_colptr(k), c_int)
+        end do
+    end if
+
+    ! Set up Bjcol aliasing work
+    Bjcol%Stype = B%Stype
+    Bjcol%Dtype = B%Dtype
+    Bjcol%Mtype = B%Mtype
+    Bjcol%nrow  = B%nrow
+    Bjcol%ncol  = 1
+    Bjcol_store%lda = ldb
+    Bjcol_store%nzval = c_loc(work(0))
+    Bjcol%Store = c_loc(Bjcol_store)
+
+    ! Do for each right hand side ...
+    do j = 0, nrhs - 1
+        count = 0
+        lstres = 3.0_${K}$
+        b_off = int(j, c_int64_t) * int(ldb, c_int64_t)
+        x_off = int(j, c_int64_t) * int(ldx, c_int64_t)
+
+        do
+            ! Compute residual R = B - op(A) * X
+            call ${P}$copy(nrow, Bmat(b_off:), ione, work(0), ione)
+            ret = sp_${P}$gemv(transc, ndone, A, Xmat(x_off:), 1_c_int, done, work(0), 1_c_int)
+
+            ! Compute componentwise relative backward error
+            do i = 0, int(A%nrow, c_int) - 1
+                rwork(i) = abs(Bmat(b_off + i))
+            end do
+
+            ! Compute abs(op(A))*abs(X) + abs(B).
+            if (notran) then
+                do k = 0, int(A%ncol, c_int) - 1
+                    xk = abs(Xmat(x_off + k))
+                    do ii_t = A_colptr(k), A_colptr(k + 1) - 1
+                        rwork(A_rowind(ii_t)) = rwork(A_rowind(ii_t)) + abs(Aval(ii_t)) * xk
+                    end do
+                end do
+            else
+                do k = 0, int(A%ncol, c_int) - 1
+                    s = 0.0_${K}$
+                    do ii_t = A_colptr(k), A_colptr(k + 1) - 1
+                        irow = int(A_rowind(ii_t), c_int)
+                        s = s + abs(Aval(ii_t)) * abs(Xmat(x_off + irow))
+                    end do
+                    rwork(k) = rwork(k) + s
+                end do
+            end if
+
+            s = 0.0_${K}$
+            do i = 0, int(A%nrow, c_int) - 1
+                if (rwork(i) > safe2) then
+                    s = max(s, abs(work(i)) / rwork(i))
+                else if (rwork(i) /= 0.0_${K}$) then
+                    s = max(s, (safe1 + abs(work(i))) / rwork(i))
+                end if
+            end do
+            berr(j) = s
+
+            ! Test stopping criterion
+            if (berr(j) > eps .and. berr(j) * 2.0_${K}$ <= lstres .and. count < ITMAX) then
+                call ${P}$gstrs(trans, L, U, perm_c, perm_r, Bjcol, stat, info)
+                call ${P}$axpy(nrow, done, work(0), ione, Xmat(x_off:), ione)
+                lstres = berr(j)
+                count = count + 1
+            else
+                exit
+            end if
+        end do
+
+        stat%RefineSteps = count
+
+        ! Bound error using ${P}$lacon2_
+        do i = 0, int(A%nrow, c_int) - 1
+            rwork(i) = abs(Bmat(b_off + i))
+        end do
+
+        if (notran) then
+            do k = 0, int(A%ncol, c_int) - 1
+                xk = abs(Xmat(x_off + k))
+                do ii_t = A_colptr(k), A_colptr(k + 1) - 1
+                    rwork(A_rowind(ii_t)) = rwork(A_rowind(ii_t)) + abs(Aval(ii_t)) * xk
+                end do
+            end do
+        else
+            do k = 0, int(A%ncol, c_int) - 1
+                s = 0.0_${K}$
+                do ii_t = A_colptr(k), A_colptr(k + 1) - 1
+                    irow = int(A_rowind(ii_t), c_int)
+                    xk = abs(Xmat(x_off + irow))
+                    s = s + abs(Aval(ii_t)) * xk
+                end do
+                rwork(k) = rwork(k) + s
+            end do
+        end if
+
+        do i = 0, int(A%nrow, c_int) - 1
+            if (rwork(i) > safe2) then
+                rwork(i) = abs(work(i)) + real(iwork(i) + 1, ${K}$) * eps * rwork(i)
+            else
+                rwork(i) = abs(work(i)) + real(iwork(i) + 1, ${K}$) * eps * rwork(i) + safe1
+            end if
+        end do
+
+        kase = 0
+        nrow_int = int(nrow, c_int)
+        do
+            ret = ${P}$lacon2_(nrow_int, work(A%nrow), work(0), iwork(A%nrow), ferr(j), kase, isave)
+            if (kase == 0) exit
+
+            if (kase == 1) then
+                ! Multiply by diag(W)*inv(op(A)**T)*(diag(C) or diag(R)).
+                if (notran .and. colequ) then
+                    do i = 0, int(A%ncol, c_int) - 1
+                        work(i) = work(i) * C(i)
+                    end do
+                else if (.not. notran .and. rowequ) then
+                    do i = 0, int(A%nrow, c_int) - 1
+                        work(i) = work(i) * R(i)
+                    end do
+                end if
+
+                call ${P}$gstrs(transt, L, U, perm_c, perm_r, Bjcol, stat, info)
+
+                do i = 0, int(A%nrow, c_int) - 1
+                    work(i) = work(i) * rwork(i)
+                end do
+            else
+                ! Multiply by (diag(C) or diag(R))*inv(op(A))*diag(W).
+                do i = 0, int(A%nrow, c_int) - 1
+                    work(i) = work(i) * rwork(i)
+                end do
+
+                call ${P}$gstrs(trans, L, U, perm_c, perm_r, Bjcol, stat, info)
+
+                if (notran .and. colequ) then
+                    do i = 0, int(A%ncol, c_int) - 1
+                        work(i) = work(i) * C(i)
+                    end do
+                else if (.not. notran .and. rowequ) then
+                    do i = 0, int(A%ncol, c_int) - 1
+                        work(i) = work(i) * R(i)
+                    end do
+                end if
+            end if
+        end do
+
+        ! Normalize error.
+        lstres = 0.0_${K}$
+        if (notran .and. colequ) then
+            do i = 0, int(A%nrow, c_int) - 1
+                lstres = max(lstres, C(i) * abs(Xmat(x_off + i)))
+            end do
+        else if (.not. notran .and. rowequ) then
+            do i = 0, int(A%nrow, c_int) - 1
+                lstres = max(lstres, R(i) * abs(Xmat(x_off + i)))
+            end do
+        else
+            do i = 0, int(A%nrow, c_int) - 1
+                lstres = max(lstres, abs(Xmat(x_off + i)))
+            end do
+        end if
+        if (lstres /= 0.0_${K}$) ferr(j) = ferr(j) / lstres
+    end do
+
+    deallocate(work)
+    deallocate(rwork)
+    deallocate(iwork)
+end subroutine ${P}$gsrfs

@@ -1,0 +1,155 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$lacon2.c (precision template; phase 1 instantiates d).
+!>
+!> ${P}$lacon2_ estimates the 1-norm of a square matrix A using reverse
+!> communication (thread-safe version using isave(0:2) for jump, j, iter).
+function ${P}$lacon2_(n, v, x, isgn, est, kase, isave) bind(C, name="${P}$lacon2_") result(ret)
+    use iso_c_binding, only: c_int
+    use superlu_kinds, only: ${K}$, blasint
+    use superlu_blas, only: ${P}$asum, i${P}$amax, ${P}$copy
+    implicit none
+    integer(c_int), intent(in) :: n
+    ${T}$, intent(inout) :: v(0:*)
+    ${T}$, intent(inout) :: x(0:*)
+    integer(c_int), intent(inout) :: isgn(0:*)
+    real(${K}$), intent(inout) :: est
+    integer(c_int), intent(inout) :: kase
+    integer(c_int), intent(inout) :: isave(0:2)
+    integer(c_int) :: ret
+
+    integer(blasint) :: c__1, n_blas
+    real(${K}$), parameter :: zero = 0.0_${K}$, one = 1.0_${K}$
+    integer(c_int) :: jlast, i
+    real(${K}$) :: altsgn, estold, temp
+
+    c__1 = 1_blasint
+    n_blas = int(n, blasint)
+    ret = 0
+
+    if (kase == 0) then
+        do i = 0, n - 1
+            x(i) = 1.0_${K}$ / real(n, ${K}$)
+        end do
+        kase = 1
+        isave(0) = 1
+        return
+    end if
+
+    select case (isave(0))
+    case (1)
+        go to 20
+    case (2)
+        go to 40
+    case (3)
+        go to 70
+    case (4)
+        go to 110
+    case (5)
+        go to 140
+    end select
+
+    ! ENTRY (isave(0) == 1): FIRST ITERATION. X HAS BEEN OVERWRITTEN BY A*X.
+20  if (n == 1) then
+        v(0) = x(0)
+        est = abs(v(0))
+        go to 150
+    end if
+    est = ${P}$asum(n_blas, x, c__1)
+
+    do i = 0, n - 1
+        x(i) = d_sign(one, x(i))
+        isgn(i) = i_dnnt(x(i))
+    end do
+    kase = 2
+    isave(0) = 2
+    return
+
+    ! ENTRY (isave(0) == 2): FIRST ITERATION. X HAS BEEN OVERWRITTEN BY TRANSPOSE(A)*X.
+40  isave(1) = int(i${P}$amax(n_blas, x, c__1), c_int)
+    isave(1) = isave(1) - 1
+    isave(2) = 2
+
+    ! MAIN LOOP - ITERATIONS 2, 3, ..., ITMAX.
+50  do i = 0, n - 1
+        x(i) = zero
+    end do
+    x(isave(1)) = one
+    kase = 1
+    isave(0) = 3
+    return
+
+    ! ENTRY (isave(0) == 3): X HAS BEEN OVERWRITTEN BY A*X.
+70  call ${P}$copy(n_blas, x, c__1, v, c__1)
+    estold = est
+    est = ${P}$asum(n_blas, v, c__1)
+
+    do i = 0, n - 1
+        if (i_dnnt(d_sign(one, x(i))) /= isgn(i)) go to 90
+    end do
+
+    ! REPEATED SIGN VECTOR DETECTED, HENCE ALGORITHM HAS CONVERGED.
+    go to 120
+
+    ! TEST FOR CYCLING.
+90  if (est <= estold) go to 120
+
+    do i = 0, n - 1
+        x(i) = d_sign(one, x(i))
+        isgn(i) = i_dnnt(x(i))
+    end do
+    kase = 2
+    isave(0) = 4
+    return
+
+    ! ENTRY (isave(0) == 4): X HAS BEEN OVERWRITTEN BY TRANSPOSE(A)*X.
+110 jlast = isave(1)
+    isave(1) = int(i${P}$amax(n_blas, x, c__1), c_int)
+    isave(1) = isave(1) - 1
+    if (x(jlast) /= abs(x(isave(1))) .and. isave(2) < 5) then
+        isave(2) = isave(2) + 1
+        go to 50
+    end if
+
+    ! ITERATION COMPLETE. FINAL STAGE.
+120 altsgn = 1.0_${K}$
+    do i = 1, n
+        x(i - 1) = altsgn * (real(i - 1, ${K}$) / real(n - 1, ${K}$) + 1.0_${K}$)
+        altsgn = -altsgn
+    end do
+    kase = 1
+    isave(0) = 5
+    return
+
+    ! ENTRY (isave(0) == 5): X HAS BEEN OVERWRITTEN BY A*X.
+140 temp = (${P}$asum(n_blas, x, c__1) / real(n * 3, ${K}$)) * 2.0_${K}$
+    if (temp > est) then
+        call ${P}$copy(n_blas, x, c__1, v, c__1)
+        est = temp
+    end if
+
+150 kase = 0
+    return
+
+contains
+
+    pure real(${K}$) function d_sign(a, b)
+        real(${K}$), intent(in) :: a, b
+        if (b >= 0.0_${K}$) then
+            d_sign = abs(a)
+        else
+            d_sign = -abs(a)
+        end if
+    end function d_sign
+
+    pure integer(c_int) function i_dnnt(a)
+        real(${K}$), intent(in) :: a
+        if (a >= 0.0_${K}$) then
+            i_dnnt = int(floor(a + 0.5_${K}$), c_int)
+        else
+            i_dnnt = -int(floor(0.5_${K}$ - a), c_int)
+        end if
+    end function i_dnnt
+
+end function ${P}$lacon2_

@@ -1,0 +1,83 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+#:set RMACH = 'smach' if K == 'sp' else 'dmach'
+!> Translation of SRC/${P}$laqgs.c (precision template; phase 1 instantiates d).
+!>
+!> ${P}$laqgs equilibrates a general sparse M-by-N matrix A using the row and
+!> column scaling factors in R and C (modified from LAPACK DLAQGE).
+subroutine ${P}$laqgs(A, r, c, rowcnd, colcnd, amax, equed) bind(C, name="${P}$laqgs")
+    use iso_c_binding, only: c_char, c_int, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: SuperMatrix, NCformat
+    use superlu_api, only: ${RMACH}$
+    use superlu_libc, only: c_string
+    implicit none
+    type(SuperMatrix), intent(inout) :: A
+    real(${K}$), intent(in) :: r(0:*)
+    real(${K}$), intent(in) :: c(0:*)
+    real(${K}$), value :: rowcnd
+    real(${K}$), value :: colcnd
+    real(${K}$), value :: amax
+    character(kind=c_char), intent(out) :: equed(*)
+
+    real(${K}$), parameter :: THRESH = 0.1_${K}$
+    type(NCformat), pointer :: Astore
+    ${T}$, pointer :: Aval(:)
+    integer(int_t), pointer :: colptr(:), rowind(:)
+    integer(int_t) :: i, j
+    integer(c_int) :: irow
+    real(${K}$) :: large, small, cj
+
+    ! Quick return if possible
+    if (A%nrow <= 0 .or. A%ncol <= 0) then
+        equed(1) = 'N'
+        return
+    end if
+
+    call c_f_pointer(A%Store, Astore)
+    call c_f_pointer(Astore%colptr, colptr, [A%ncol + 1])
+    colptr(0:) => colptr
+    call c_f_pointer(Astore%rowind, rowind, [max(1_int_t, Astore%nnz)])
+    rowind(0:) => rowind
+    call c_f_pointer(Astore%nzval, Aval, [max(1_int_t, Astore%nnz)])
+    Aval(0:) => Aval
+
+    ! Initialize LARGE and SMALL.
+    small = ${RMACH}$(c_string("Safe minimum")) / ${RMACH}$(c_string("Precision"))
+    large = 1.0_${K}$ / small
+
+    if (rowcnd >= THRESH .and. amax >= small .and. amax <= large) then
+        if (colcnd >= THRESH) then
+            equed(1) = 'N'
+        else
+            ! Column scaling
+            do j = 0, A%ncol - 1
+                cj = c(j)
+                do i = colptr(j), colptr(j + 1) - 1
+                    Aval(i) = Aval(i) * cj
+                end do
+            end do
+            equed(1) = 'C'
+        end if
+    else if (colcnd >= THRESH) then
+        ! Row scaling, no column scaling
+        do j = 0, A%ncol - 1
+            do i = colptr(j), colptr(j + 1) - 1
+                irow = int(rowind(i), c_int)
+                Aval(i) = Aval(i) * r(irow)
+            end do
+        end do
+        equed(1) = 'R'
+    else
+        ! Row and column scaling
+        do j = 0, A%ncol - 1
+            cj = c(j)
+            do i = colptr(j), colptr(j + 1) - 1
+                irow = int(rowind(i), c_int)
+                Aval(i) = Aval(i) * (cj * r(irow))
+            end do
+        end do
+        equed(1) = 'B'
+    end if
+end subroutine ${P}$laqgs
