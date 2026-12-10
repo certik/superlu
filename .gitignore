@@ -16,3 +16,6 @@ SRC/superlu_config.h
 # Visual Studio
 /.vs
 /out/build
+# pixi environments
+.pixi/*
+!.pixi/config.toml
