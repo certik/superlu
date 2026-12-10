@@ -1,0 +1,544 @@
+#:if CMPLX
+#:stop "xgsitrf.fypp: TODO complex"
+#:endif
+#:if P == 'd'
+#:set SLU_DTYPE = 'SLU_D'
+#:else
+#:set SLU_DTYPE = 'SLU_S'
+#:endif
+!> Translation of SRC/${P}$gsitrf.c.
+!>
+!> ${P}$gsitrf: computes an ILU factorization of a general sparse m-by-n
+!> matrix A using partial pivoting with row interchanges: Pr * A = L * U.
+
+subroutine ${P}$gsitrf(options, A, relax, panel_size_in, etree, work, lwork, &
+                       perm_c, perm_r, L, U, Glu, stat, info) &
+        bind(C, name="${P}$gsitrf")
+    use iso_c_binding, only: c_int, c_float, c_ptr, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: superlu_options_t, SuperMatrix, NCPformat, &
+                             SCformat, NCformat, GlobalLU_t, SuperLUStat_t, &
+                             SLU_EMPTY, NO_MARKER, YES, SamePattern_SameRowPerm, &
+                             DROP_SECONDARY, DROP_PROWS, DROP_COLUMN, &
+                             DROP_AREA, DROP_DYNAMIC, MT_LUSUP => LUSUP, &
+                             MT_LSUB => LSUB, &
+                             SLU_SC, ${SLU_DTYPE}$, SLU_TRLU, SLU_NC, SLU_TRU, &
+                             PH_FACT => FACT, TRSV, GEMV, NPHASES
+    use superlu_api, only: ${P}$LUMemInit, SetIWork, ${P}$SetRWork, ${P}$LUWorkFree, &
+                           ${P}$LUMemXpand, sp_ienv, ilu_heap_relax_snode, &
+                           ilu_relax_snode, ifill, mark_relax, ilu_${P}$drop_row, &
+                           ilu_${P}$snode_dfs, ${P}$snode_bmod, ilu_${P}$pivotL, &
+                           ilu_${P}$panel_dfs, ${P}$panel_bmod, ilu_${P}$column_dfs, &
+                           ${P}$column_bmod, ilu_${P}$copy_to_ucol, resetrep_col, &
+                           ilu_countnz, fixupL, ${P}$Create_SuperNode_Matrix, &
+                           ${P}$Create_CompCol_Matrix, superlu_free
+    implicit none
+
+    type(superlu_options_t) :: options
+    type(SuperMatrix) :: A
+    integer(c_int), value :: relax, panel_size_in
+    integer(c_int) :: etree(0:*)
+    type(c_ptr), value :: work
+    integer(int_t), value :: lwork
+    integer(c_int) :: perm_c(0:*), perm_r(0:*)
+    type(SuperMatrix) :: L, U
+    type(GlobalLU_t) :: Glu
+    type(SuperLUStat_t) :: stat
+    integer(int_t) :: info
+
+    type(NCPformat), pointer :: Astore
+    type(SCformat), pointer :: Lstore
+    type(NCformat), pointer :: Ustore
+    type(c_ptr) :: iwork_ptr, dwork_ptr
+    type(c_ptr) :: segrep_ptr, parent_ptr, xplore_ptr, repfnz_ptr
+    type(c_ptr) :: panel_lsub_ptr, xprune_ptr, marker_ptr
+    type(c_ptr) :: dense_ptr, tempv_ptr
+    integer(c_int), pointer :: iwork(:), parent(:), marker(:), panel_histo(:)
+    integer(c_int), pointer, contiguous :: segrep(:), repfnz(:), panel_lsub(:)
+    integer(int_t), pointer :: xplore(:)
+    ${T}$, pointer :: dwork(:), tempv(:)
+    ${T}$, pointer, contiguous :: dense(:)
+    ${T}$, pointer :: a_val(:), lusup(:), ucol(:)
+    integer(int_t), pointer :: asub(:), xa_begin(:), xa_end(:)
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:), xlusup(:), usub(:), xusub(:)
+    real(c_float), pointer :: ops(:)
+
+    integer(c_int), allocatable :: iperm_r(:), iperm_c(:), swap(:), iswap(:)
+    integer(c_int), allocatable :: relax_end(:), relax_fsupc(:), marker_relax(:)
+    real(${K}$), allocatable :: amax(:), dwork2(:)
+    real(${K}$) :: dwork2_dummy(1)
+
+    integer(c_int) :: panel_size, fact, drop_rule, milu
+    real(${K}$) :: diag_pivot_thresh, drop_tol, fill_ini, gamma, fill_tol
+    real(${K}$) :: alpha, omega, tol_L, tol_U, tmp
+    ${T}$ :: drop_sum
+    ${T}$, parameter :: zero = 0.0_${K}$, one = 1.0_${K}$
+    integer(c_int) :: pivrow, nseg1, nseg, jcol, jj, kcol, icol
+    integer(c_int) :: m, n, min_mn, jsupno, fsupc, w_def, usepr
+    integer(c_int) :: last_drop, quota, nnzAj, nnzLj, nnzUj
+    integer(c_int) :: first, last, i, row, relaxed_supernodes, err_i
+    integer(int_t) :: drop_row, k, iinfo, new_next, nextlu, nextu
+    integer(int_t) :: nzlumax, nzlmax, nextl, nnzL, nnzU
+
+    panel_size = panel_size_in
+    fact = options%Fact
+    diag_pivot_thresh = options%DiagPivotThresh
+    drop_tol = options%ILU_DropTol
+    fill_ini = options%ILU_FillTol
+    gamma = options%ILU_FillFactor
+    drop_rule = options%ILU_DropRule
+    milu = options%ILU_MILU
+    tol_L = drop_tol
+    tol_U = drop_tol
+
+    iinfo = 0
+    m = int(A%nrow, c_int)
+    n = int(A%ncol, c_int)
+    min_mn = min(m, n)
+    call c_f_pointer(A%Store, Astore)
+    call c_f_pointer(Astore%nzval, a_val, [Astore%nnz])
+    a_val(0:Astore%nnz-1) => a_val
+    call c_f_pointer(Astore%rowind, asub, [Astore%nnz])
+    asub(0:Astore%nnz-1) => asub
+    call c_f_pointer(Astore%colbeg, xa_begin, [n])
+    xa_begin(0:n-1) => xa_begin
+    call c_f_pointer(Astore%colend, xa_end, [n])
+    xa_end(0:n-1) => xa_end
+
+    call c_f_pointer(stat%panel_histo, panel_histo, [max(n, panel_size) + 1])
+    panel_histo(0:max(n, panel_size)) => panel_histo
+    call c_f_pointer(stat%ops, ops, [NPHASES])
+    ops(0:NPHASES-1) => ops
+
+    ! Allocate storage common to the factor routines
+    info = ${P}$LUMemInit(fact, work, lwork, m, n, Astore%nnz, panel_size, &
+                          gamma, L, U, Glu, iwork_ptr, dwork_ptr)
+    if (info /= 0) return
+
+    call c_f_pointer(Glu%xsup, xsup, [n + 1])
+    xsup(0:n) => xsup
+    call c_f_pointer(Glu%supno, supno, [n + 1])
+    supno(0:n) => supno
+    call c_f_pointer(Glu%xlsub, xlsub, [n + 1])
+    xlsub(0:n) => xlsub
+    call c_f_pointer(Glu%xlusup, xlusup, [n + 1])
+    xlusup(0:n) => xlusup
+    call c_f_pointer(Glu%xusub, xusub, [n + 1])
+    xusub(0:n) => xusub
+
+    call c_f_pointer(iwork_ptr, iwork, [1])
+    call c_f_pointer(dwork_ptr, dwork, [1])
+    call SetIWork(m, n, panel_size, iwork, segrep_ptr, parent_ptr, xplore_ptr, &
+                  repfnz_ptr, panel_lsub_ptr, xprune_ptr, marker_ptr)
+    call superlu_free(xprune_ptr)  ! not used in ILU
+
+    call c_f_pointer(segrep_ptr, segrep, [max(m, n)])
+    segrep(0:max(m, n)-1) => segrep
+    call c_f_pointer(parent_ptr, parent, [m])
+    parent(0:m-1) => parent
+    call c_f_pointer(xplore_ptr, xplore, [m])
+    xplore(0:m-1) => xplore
+    call c_f_pointer(repfnz_ptr, repfnz, [panel_size * m])
+    repfnz(0:panel_size*m-1) => repfnz
+    call c_f_pointer(panel_lsub_ptr, panel_lsub, [panel_size * m])
+    panel_lsub(0:panel_size*m-1) => panel_lsub
+    call c_f_pointer(marker_ptr, marker, [NO_MARKER * m])
+    marker(0:NO_MARKER*m-1) => marker
+
+    call ${P}$SetRWork(m, panel_size, dwork, dense_ptr, tempv_ptr)
+    call c_f_pointer(dense_ptr, dense, [panel_size * m])
+    dense(0:panel_size*m-1) => dense
+    call c_f_pointer(tempv_ptr, tempv, [1])
+
+    allocate(marker_relax(0:m-1))
+
+    if (fact == SamePattern_SameRowPerm) then
+        usepr = 1
+        allocate(iperm_r(0:m-1))
+        do k = 0, m - 1
+            iperm_r(perm_r(k)) = int(k, c_int)
+        end do
+    else
+        usepr = 0
+    end if
+
+    allocate(iperm_c(0:n-1), swap(0:n-1), iswap(0:n-1))
+    do k = 0, n - 1
+        iperm_c(perm_c(k)) = int(k, c_int)
+    end do
+    do k = 0, n - 1
+        swap(k) = iperm_c(k)
+        iswap(k) = perm_c(k)
+    end do
+
+    allocate(amax(0:max(panel_size - 1, 0)))
+    if (iand(drop_rule, DROP_SECONDARY) /= 0) then
+        allocate(dwork2(0:max(n - 1, 0)))
+    end if
+
+    nnzAj = 0
+    nnzLj = 0
+    nnzUj = 0
+    last_drop = max(min_mn - 2 * sp_ienv(7_c_int), &
+                    int(real(min_mn, ${K}$) * 0.95_${K}$, c_int))
+    alpha = real(n, ${K}$) ** (-1.0_${K}$ / options%ILU_MILU_Dim)
+
+    ! Identify relaxed snodes
+    allocate(relax_end(0:n-1), relax_fsupc(0:n-1))
+    if (options%SymmetricMode == YES) then
+        call ilu_heap_relax_snode(n, etree, relax, marker, relax_end, relax_fsupc)
+    else
+        call ilu_relax_snode(n, etree, relax, marker, relax_end, relax_fsupc)
+    end if
+
+    call ifill(perm_r, m, SLU_EMPTY)
+    call ifill(marker, m * NO_MARKER, SLU_EMPTY)
+    supno(0) = -1
+    xsup(0) = 0
+    xlsub(0) = 0
+    xusub(0) = 0
+    xlusup(0) = 0
+    w_def = panel_size
+
+    ! Mark the rows used by relaxed supernodes
+    call ifill(marker_relax, m, SLU_EMPTY)
+    relaxed_supernodes = mark_relax(m, relax_end, relax_fsupc, xa_begin, xa_end, &
+                                    asub, marker_relax)
+
+    ! Work on one "panel" at a time.
+    jcol = 0
+    do while (jcol < min_mn)
+        if (relax_end(jcol) /= SLU_EMPTY) then  ! start of a relaxed snode
+            kcol = relax_end(jcol)  ! end of the relaxed snode
+            panel_histo(kcol - jcol + 1) = panel_histo(kcol - jcol + 1) + 1
+
+            ! Drop small rows in the previous supernode.
+            if (jcol > 0 .and. jcol < last_drop) then
+                first = xsup(supno(jcol - 1))
+                last = jcol - 1
+
+                ! Compute the quota
+                if (iand(drop_rule, DROP_PROWS) /= 0) then
+                    quota = int(gamma * real(Astore%nnz, ${K}$) / real(m, ${K}$) * &
+                                real(m - first, ${K}$) / real(m, ${K}$) * &
+                                real(last - first + 1, ${K}$), c_int)
+                else if (iand(drop_rule, DROP_COLUMN) /= 0) then
+                    quota = 0
+                    do i = first, last
+                        quota = quota + int(xa_end(i) - xa_begin(i), c_int)
+                    end do
+                    quota = int(gamma * real(quota, ${K}$) * real(m - first, ${K}$) / &
+                                real(m, ${K}$), c_int)
+                else if (iand(drop_rule, DROP_AREA) /= 0) then
+                    quota = int(gamma * real(nnzAj, ${K}$) * &
+                                (1.0_${K}$ - 0.5_${K}$ * real(last + 1, ${K}$) / real(m, ${K}$)) - &
+                                real(nnzLj, ${K}$), c_int)
+                else
+                    quota = m * n
+                end if
+                fill_tol = fill_ini ** (1.0_${K}$ - 0.5_${K}$ * real(first + last, ${K}$) / &
+                                        real(min_mn, ${K}$))
+
+                ! Drop small rows
+                if (allocated(dwork2)) then
+                    drop_row = ilu_${P}$drop_row(options, first, last, tol_L, quota, &
+                                                 nnzLj, fill_tol, Glu, tempv, dwork2, 0_c_int)
+                else
+                    drop_row = ilu_${P}$drop_row(options, first, last, tol_L, quota, &
+                                                 nnzLj, fill_tol, Glu, tempv, dwork2_dummy, 0_c_int)
+                end if
+                ! Reset the parameters
+                if (iand(drop_rule, DROP_DYNAMIC) /= 0) then
+                    if (gamma * real(nnzAj, ${K}$) * &
+                        (1.0_${K}$ - 0.5_${K}$ * real(last + 1, ${K}$) / real(m, ${K}$)) < &
+                        real(nnzLj, ${K}$)) then
+                        tol_L = min(1.0_${K}$, tol_L * 2.0_${K}$)
+                    else
+                        tol_L = max(drop_tol, tol_L * 0.5_${K}$)
+                    end if
+                end if
+                if (fill_tol < 0.0_${K}$) iinfo = iinfo - int(fill_tol, c_int)
+            end if
+
+            ! Factorize the relaxed supernode(jcol:kcol)
+            info = ilu_${P}$snode_dfs(jcol, kcol, asub, xa_begin, xa_end, &
+                                      marker, Glu)
+            if (info /= 0) return
+
+            nextu = xusub(jcol)
+            nextlu = xlusup(jcol)
+            jsupno = supno(jcol)
+            fsupc = xsup(jsupno)
+            new_next = nextlu + (xlsub(fsupc + 1) - xlsub(fsupc)) * int(kcol - jcol + 1, int_t)
+            nzlumax = Glu%nzlumax
+            do while (new_next > nzlumax)
+                info = ${P}$LUMemXpand(jcol, nextlu, MT_LUSUP, nzlumax, Glu)
+                if (info /= 0) return
+            end do
+
+            do icol = jcol, kcol
+                xusub(icol + 1) = nextu
+
+                amax(0) = 0.0_${K}$
+                ! Scatter into SPA dense[*]
+                do k = xa_begin(icol), xa_end(icol) - 1
+                    tmp = abs(a_val(k))
+                    if (tmp > amax(0)) amax(0) = tmp
+                    dense(asub(k)) = a_val(k)
+                end do
+                nnzAj = nnzAj + int(xa_end(icol) - xa_begin(icol), c_int)
+                if (amax(0) == 0.0_${K}$) amax(0) = fill_ini
+
+                ! Numeric update within the snode
+                err_i = ${P}$snode_bmod(icol, jsupno, fsupc, dense, tempv, Glu, stat)
+
+                if (usepr /= 0) pivrow = iperm_r(icol)
+                fill_tol = fill_ini ** (1.0_${K}$ - real(icol, ${K}$) / real(min_mn, ${K}$))
+                info = ilu_${P}$pivotL(icol, diag_pivot_thresh, usepr, perm_r, &
+                                       iperm_c(icol), swap, iswap, marker_relax, &
+                                       pivrow, amax(0) * fill_tol, milu, zero, &
+                                       Glu, stat)
+                if (info /= 0) then
+                    iinfo = iinfo + 1
+                    marker(pivrow) = kcol
+                end if
+            end do
+
+            jcol = kcol + 1
+
+        else  ! Work on one panel of panel_size columns
+
+            ! Adjust panel_size so that a panel won't overlap with next relaxed snode.
+            panel_size = w_def
+            k = jcol + 1
+            do while (k < min(jcol + panel_size, min_mn))
+                if (relax_end(k) /= SLU_EMPTY) then
+                    panel_size = int(k, c_int) - jcol
+                    exit
+                end if
+                k = k + 1
+            end do
+            if (k == min_mn) panel_size = min_mn - jcol
+            panel_histo(panel_size) = panel_histo(panel_size) + 1
+
+            ! symbolic factor on a panel of columns
+            call ilu_${P}$panel_dfs(m, panel_size, jcol, A, perm_r, nseg1, &
+                                    dense, amax, panel_lsub, segrep, repfnz, &
+                                    marker, parent, xplore, Glu)
+
+            ! numeric sup-panel updates in topological order
+            call ${P}$panel_bmod(m, panel_size, jcol, nseg1, dense, &
+                                 tempv, segrep, repfnz, Glu, stat)
+
+            ! Sparse LU within the panel, and below panel diagonal
+            do jj = jcol, jcol + panel_size - 1
+                k = int(jj - jcol, int_t) * int(m, int_t)  ! column index for w-wide arrays
+                nseg = nseg1  ! Begin after all the panel segments
+                nnzAj = nnzAj + int(xa_end(jj) - xa_begin(jj), c_int)
+
+                info = ilu_${P}$column_dfs(m, jj, perm_r, nseg, panel_lsub(k:), &
+                                           segrep, repfnz(k:), marker, parent, &
+                                           xplore, Glu)
+                if (info /= 0) return
+
+                ! Numeric updates
+                info = ${P}$column_bmod(jj, nseg - nseg1, dense(k:), tempv, &
+                                        segrep(nseg1:), repfnz(k:), jcol, Glu, stat)
+                if (info /= 0) return
+
+                ! Make a fill-in position if the column is entirely zero
+                if (xlsub(jj + 1) == xlsub(jj)) then
+                    nzlmax = Glu%nzlmax
+                    nextl = xlsub(jj) + 1
+                    if (nextl >= nzlmax) then
+                        err_i = int(${P}$LUMemXpand(jj, nextl, MT_LSUB, nzlmax, Glu), c_int)
+                        if (err_i /= 0) then
+                            info = err_i
+                            return
+                        end if
+                    end if
+                    call c_f_pointer(Glu%lsub, lsub, [Glu%nzlmax])
+                    lsub(0:Glu%nzlmax-1) => lsub
+                    call c_f_pointer(Glu%lusup, lusup, [Glu%nzlumax])
+                    lusup(0:Glu%nzlumax-1) => lusup
+
+                    xlsub(jj + 1) = xlsub(jj + 1) + 1
+                    xlusup(jj + 1) = xlusup(jj + 1) + 1
+                    lusup(xlusup(jj)) = zero
+
+                    ! Choose a row index (pivrow) for fill-in
+                    do i = jj, n - 1
+                        if (marker_relax(swap(i)) <= jj) then
+                            row = swap(i)
+                            marker(2 * m + row) = jj
+                            lsub(xlsub(jj)) = row
+                            exit
+                        end if
+                    end do
+                end if
+
+                ! Compute the quota
+                if (iand(drop_rule, DROP_PROWS) /= 0) then
+                    quota = int(gamma * real(Astore%nnz, ${K}$) / real(m, ${K}$) * &
+                                real(jj, ${K}$) / real(m, ${K}$), c_int)
+                else if (iand(drop_rule, DROP_COLUMN) /= 0) then
+                    quota = int(gamma * real(xa_end(jj) - xa_begin(jj), ${K}$) * &
+                                real(jj + 1, ${K}$) / real(m, ${K}$), c_int)
+                else if (iand(drop_rule, DROP_AREA) /= 0) then
+                    quota = int(gamma * 0.9_${K}$ * real(nnzAj, ${K}$) * 0.5_${K}$ - &
+                                real(nnzUj, ${K}$), c_int)
+                else
+                    quota = m
+                end if
+
+                ! Copy the U-segments to ucol[*] and drop small entries
+                if (allocated(dwork2)) then
+                    info = ilu_${P}$copy_to_ucol(jj, nseg, segrep, repfnz(k:), &
+                                                 perm_r, dense(k:), drop_rule, milu, &
+                                                 amax(jj - jcol) * tol_U, quota, &
+                                                 drop_sum, nnzUj, Glu, dwork2)
+                else
+                    info = ilu_${P}$copy_to_ucol(jj, nseg, segrep, repfnz(k:), &
+                                                 perm_r, dense(k:), drop_rule, milu, &
+                                                 amax(jj - jcol) * tol_U, quota, &
+                                                 drop_sum, nnzUj, Glu, dwork2_dummy)
+                end if
+                if (info /= 0) return
+
+                ! Reset the dropping threshold if required
+                if (iand(drop_rule, DROP_DYNAMIC) /= 0) then
+                    if (gamma * 0.9_${K}$ * real(nnzAj, ${K}$) * 0.5_${K}$ < real(nnzLj, ${K}$)) then
+                        tol_U = min(1.0_${K}$, tol_U * 2.0_${K}$)
+                    else
+                        tol_U = max(drop_tol, tol_U * 0.5_${K}$)
+                    end if
+                end if
+
+                if (drop_sum /= zero) then
+                    if (drop_sum > zero) then
+                        omega = min(2.0_${K}$ * (1.0_${K}$ - alpha) * amax(jj - jcol) / drop_sum, one)
+                    else
+                        omega = max(2.0_${K}$ * (1.0_${K}$ - alpha) * amax(jj - jcol) / drop_sum, -one)
+                    end if
+                    drop_sum = drop_sum * omega
+                end if
+                if (usepr /= 0) pivrow = iperm_r(jj)
+                fill_tol = fill_ini ** (1.0_${K}$ - real(jj, ${K}$) / real(min_mn, ${K}$))
+                info = ilu_${P}$pivotL(jj, diag_pivot_thresh, usepr, perm_r, &
+                                       iperm_c(jj), swap, iswap, marker_relax, &
+                                       pivrow, amax(jj - jcol) * fill_tol, milu, &
+                                       drop_sum, Glu, stat)
+                if (info /= 0) then
+                    iinfo = iinfo + 1
+                    marker(m + pivrow) = jj
+                    marker(2 * m + pivrow) = jj
+                end if
+
+                ! Reset repfnz[] for this column
+                call resetrep_col(nseg, segrep, repfnz(k:))
+
+                ! Start a new supernode, drop the previous one
+                if (jj > 0 .and. jj < last_drop) then
+                    if (supno(jj) > supno(jj - 1)) then
+                        first = xsup(supno(jj - 1))
+                        last = jj - 1
+
+                        ! Compute the quota
+                        if (iand(drop_rule, DROP_PROWS) /= 0) then
+                            quota = int(gamma * real(Astore%nnz, ${K}$) / real(m, ${K}$) * &
+                                        real(m - first, ${K}$) / real(m, ${K}$) * &
+                                        real(last - first + 1, ${K}$), c_int)
+                        else if (iand(drop_rule, DROP_COLUMN) /= 0) then
+                            quota = 0
+                            do i = first, last
+                                quota = quota + int(xa_end(i) - xa_begin(i), c_int)
+                            end do
+                            quota = int(gamma * real(quota, ${K}$) * real(m - first, ${K}$) / &
+                                        real(m, ${K}$), c_int)
+                        else if (iand(drop_rule, DROP_AREA) /= 0) then
+                            quota = int(gamma * real(nnzAj, ${K}$) * &
+                                        (1.0_${K}$ - 0.5_${K}$ * real(last + 1, ${K}$) / real(m, ${K}$)) - &
+                                        real(nnzLj, ${K}$), c_int)
+                        else
+                            quota = m * n
+                        end if
+                        fill_tol = fill_ini ** (1.0_${K}$ - 0.5_${K}$ * real(first + last, ${K}$) / &
+                                                real(min_mn, ${K}$))
+
+                        ! Drop small rows
+                        if (allocated(dwork2)) then
+                            drop_row = ilu_${P}$drop_row(options, first, last, tol_L, quota, &
+                                                         nnzLj, fill_tol, Glu, tempv, dwork2, 1_c_int)
+                        else
+                            drop_row = ilu_${P}$drop_row(options, first, last, tol_L, quota, &
+                                                         nnzLj, fill_tol, Glu, tempv, dwork2_dummy, 1_c_int)
+                        end if
+
+                        ! Reset the parameters
+                        if (iand(drop_rule, DROP_DYNAMIC) /= 0) then
+                            if (gamma * real(nnzAj, ${K}$) * &
+                                (1.0_${K}$ - 0.5_${K}$ * real(last + 1, ${K}$) / real(m, ${K}$)) < &
+                                real(nnzLj, ${K}$)) then
+                                tol_L = min(1.0_${K}$, tol_L * 2.0_${K}$)
+                            else
+                                tol_L = max(drop_tol, tol_L * 0.5_${K}$)
+                            end if
+                        end if
+                        if (fill_tol < 0.0_${K}$) iinfo = iinfo - int(fill_tol, c_int)
+                    end if
+                end if
+            end do
+
+            jcol = jcol + panel_size  ! Move to the next panel
+        end if
+    end do
+
+    info = iinfo
+
+    if (m > n) then
+        k = 0
+        do i = 0, m - 1
+            if (perm_r(i) == SLU_EMPTY) then
+                perm_r(i) = n + int(k, c_int)
+                k = k + 1
+            end if
+        end do
+    end if
+
+    call ilu_countnz(min_mn, nnzL, nnzU, Glu)
+    call fixupL(min_mn, perm_r, Glu)
+
+    call ${P}$LUWorkFree(iwork, dwork, Glu)  ! Free work space and compress storage
+    call superlu_free(xplore_ptr)
+
+    if (fact == SamePattern_SameRowPerm) then
+        call c_f_pointer(L%Store, Lstore)
+        Lstore%nnz = nnzL
+        Lstore%nsuper = supno(n)
+        Lstore%nzval = Glu%lusup
+        Lstore%nzval_colptr = Glu%xlusup
+        Lstore%rowind = Glu%lsub
+        Lstore%rowind_colptr = Glu%xlsub
+        call c_f_pointer(U%Store, Ustore)
+        Ustore%nnz = nnzU
+        Ustore%nzval = Glu%ucol
+        Ustore%rowind = Glu%usub
+        Ustore%colptr = Glu%xusub
+    else
+        call c_f_pointer(Glu%lusup, lusup, [max(Glu%nzlumax, 1_int_t)])
+        call c_f_pointer(Glu%lsub, lsub, [max(Glu%nzlmax, 1_int_t)])
+        call c_f_pointer(Glu%ucol, ucol, [max(Glu%nzumax, 1_int_t)])
+        call c_f_pointer(Glu%usub, usub, [max(Glu%nzumax, 1_int_t)])
+        call ${P}$Create_SuperNode_Matrix(L, m, min_mn, nnzL, &
+                                          lusup, xlusup, lsub, xlsub, &
+                                          supno, xsup, SLU_SC, ${SLU_DTYPE}$, SLU_TRLU)
+        call ${P}$Create_CompCol_Matrix(U, min_mn, min_mn, nnzU, &
+                                        ucol, usub, xusub, &
+                                        SLU_NC, ${SLU_DTYPE}$, SLU_TRU)
+    end if
+
+    ops(PH_FACT) = ops(PH_FACT) + ops(TRSV) + ops(GEMV)
+    Glu%num_expansions = Glu%num_expansions - 1
+    stat%expansions = Glu%num_expansions
+end subroutine ${P}$gsitrf

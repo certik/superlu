@@ -1,0 +1,78 @@
+#:if CMPLX
+#:stop "ilu_xsnode_dfs.fypp: TODO complex"
+#:endif
+!> Translation of SRC/ilu_${P}$snode_dfs.c.
+!>
+!> ilu_${P}$snode_dfs: determine the union of the row structures of those
+!> columns within the relaxed supernode [jcol, kcol].
+
+integer(c_int) function ilu_${P}$snode_dfs(jcol, kcol, asub, xa_begin, xa_end, &
+                                           marker, Glu) &
+        bind(C, name="ilu_${P}$snode_dfs") result(res)
+    use iso_c_binding, only: c_int, c_f_pointer
+    use superlu_kinds, only: int_t
+    use superlu_types, only: GlobalLU_t, MT_LSUB => LSUB
+    use superlu_api, only: ${P}$LUMemXpand
+    implicit none
+
+    integer(c_int), value :: jcol, kcol
+    integer(int_t) :: asub(0:*), xa_begin(0:*), xa_end(0:*)
+    integer(c_int) :: marker(0:*)
+    type(GlobalLU_t) :: Glu
+
+    integer(int_t) :: i, k, nextl, mem_error, nzlmax
+    integer(c_int) :: nsuper, krow, kmark, n
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:)
+
+    n = Glu%n
+    nzlmax = Glu%nzlmax
+    call c_f_pointer(Glu%xsup, xsup, [n + 1])
+    xsup(0:n) => xsup
+    call c_f_pointer(Glu%supno, supno, [n + 1])
+    supno(0:n) => supno
+    call c_f_pointer(Glu%lsub, lsub, [nzlmax])
+    lsub(0:nzlmax-1) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [n + 1])
+    xlsub(0:n) => xlsub
+
+    supno(jcol) = supno(jcol) + 1
+    nsuper = supno(jcol)  ! Next available supernode number
+    nextl = xlsub(jcol)
+
+    do i = jcol, kcol
+        ! For each nonzero in A[*,i]
+        do k = xa_begin(i), xa_end(i) - 1
+            krow = int(asub(k), c_int)
+            kmark = marker(krow)
+            if (kmark /= kcol) then  ! First time visit krow
+                marker(krow) = kcol
+                lsub(nextl) = krow
+                nextl = nextl + 1
+                if (nextl >= nzlmax) then
+                    mem_error = ${P}$LUMemXpand(jcol, nextl, MT_LSUB, nzlmax, Glu)
+                    if (mem_error /= 0) then
+                        res = int(mem_error, c_int)
+                        return
+                    end if
+                    call c_f_pointer(Glu%lsub, lsub, [nzlmax])
+                    lsub(0:nzlmax-1) => lsub
+                end if
+            end if
+        end do
+        supno(i) = nsuper
+    end do
+
+    ! Supernode > 1
+    if (jcol < kcol) then
+        do i = jcol + 1, kcol
+            xlsub(i) = nextl
+        end do
+    end if
+
+    xsup(nsuper + 1) = kcol + 1
+    supno(kcol + 1) = nsuper
+    xlsub(kcol + 1) = nextl
+
+    res = 0
+end function ilu_${P}$snode_dfs

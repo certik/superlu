@@ -1,0 +1,429 @@
+#:if CMPLX
+#:stop "xgsisx.fypp: TODO complex"
+#:endif
+#:if P == 'd'
+#:set SLU_DTYPE = 'SLU_D'
+#:else
+#:set SLU_DTYPE = 'SLU_S'
+#:endif
+!> Translation of SRC/${P}$gsisx.c.
+!>
+!> ${P}$gsisx: computes an approximate solution of linear equations
+!> A*X=B or A'*X=B using the ILU factorization from ${P}$gsitrf(), with
+!> optional MC64 scaling/row permutation, equilibration, pivot growth,
+!> and condition number estimation.
+
+subroutine ${P}$gsisx(options, A, perm_c, perm_r, etree, equed, R, C, &
+                      L, U, work, lwork, B, X, recip_pivot_growth, rcond, &
+                      Glu, mem_usage, stat, info) &
+        bind(C, name="${P}$gsisx")
+    use iso_c_binding, only: c_int, c_float, c_double, c_char, c_null_char, &
+                             c_ptr, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: superlu_options_t, SuperMatrix, DNformat, &
+                             NCformat, NRformat, GlobalLU_t, mem_usage_t, &
+                             SuperLUStat_t, DOFACT, SamePattern, &
+                             SamePattern_SameRowPerm, FACTORED, NO, YES, &
+                             NOTRANS, TRANS, CONJ, LargeDiag_MC64, MY_PERMC, &
+                             SLU_NC, SLU_NR, SLU_DN, ${SLU_DTYPE}$, SLU_GE, &
+                             PH_EQUIL => EQUIL, COLPERM, ETREE_PH => ETREE, FACT, RCOND_PH => RCOND, &
+                             SOLVE, NPHASES
+    use superlu_api, only: ${P}$mach, input_error, sp_ienv, SuperLU_timer_, &
+                           ${P}$Create_CompCol_Matrix, ${P}$ldperm, ${P}$gsequ, &
+                           ${P}$laqgs, get_perm_c, sp_preorder, ${P}$gsitrf, &
+                           Destroy_CompCol_Permuted, Destroy_SuperMatrix_Store, &
+                           ${P}$PivotGrowth, ${P}$langs, ${P}$gscon, ${P}$gstrs, &
+                           ilu_${P}$QuerySpace
+    implicit none
+
+    type(superlu_options_t) :: options
+    type(SuperMatrix), target :: A
+    integer(c_int) :: perm_c(0:*), perm_r(0:*), etree(0:*)
+    character(kind=c_char) :: equed(*)
+    real(${K}$) :: R(0:*), C(0:*)
+    type(SuperMatrix) :: L, U
+    type(c_ptr), value :: work
+    integer(int_t), value :: lwork
+    type(SuperMatrix) :: B, X
+    real(${K}$) :: recip_pivot_growth, rcond
+    type(GlobalLU_t) :: Glu
+    type(mem_usage_t) :: mem_usage
+    type(SuperLUStat_t) :: stat
+    integer(int_t) :: info
+
+    type(DNformat), pointer :: Bstore, Xstore
+    type(NRformat), pointer :: Astore_nr
+    type(NCformat), pointer :: Astore_nc
+    ${T}$, pointer :: Bmat(:), Xmat(:), nzval(:)
+    integer(int_t), pointer :: colptr(:), rowind(:)
+    real(c_double), pointer :: utime(:)
+    type(SuperMatrix), target :: AA_local
+    type(SuperMatrix), pointer :: AA
+    type(SuperMatrix) :: AC
+
+    integer(c_int), allocatable :: perm(:), perm_tmp(:)
+
+    integer(c_int) :: ldb, ldx, nrhs, n
+    logical :: colequ, equil, nofact, notran, rowequ, mc64
+    integer(c_int) :: permc_spec, trant
+    character(kind=c_char) :: norm(2)
+    real(${K}$) :: amax, anorm, bignum, smlnum, colcnd, rowcnd, rcmax, rcmin
+    integer(c_int) :: relax, panel_size, info1, ii, i, j
+    integer(int_t) :: nnz, k
+    real(c_double) :: t0
+
+    interface
+        ! Call scalar libm exp directly so gfortran does not vectorize to
+        ! libmvec (_ZGVbN2v_exp), which can differ by 1 ULP from C's exp().
+#:if P == 'd'
+        real(c_double) function c_exp(x) bind(C, name="exp")
+            import :: c_double
+            real(c_double), value :: x
+        end function c_exp
+#:else
+        real(c_float) function c_exp(x) bind(C, name="expf")
+            import :: c_float
+            real(c_float), value :: x
+        end function c_exp
+#:endif
+    end interface
+
+    call c_f_pointer(B%Store, Bstore)
+    call c_f_pointer(X%Store, Xstore)
+    ldb = int(Bstore%lda, c_int)
+    ldx = int(Xstore%lda, c_int)
+    nrhs = int(B%ncol, c_int)
+    n = int(B%nrow, c_int)
+
+    info = 0
+    nofact = (options%Fact /= FACTORED)
+    equil = (options%Equil == YES)
+    notran = (options%Trans == NOTRANS)
+    mc64 = (options%RowPerm == LargeDiag_MC64)
+
+    if (nofact) then
+        equed(1) = 'N'
+        rowequ = .false.
+        colequ = .false.
+    else
+        rowequ = (equed(1) == 'R' .or. equed(1) == 'B')
+        colequ = (equed(1) == 'C' .or. equed(1) == 'B')
+        smlnum = ${P}$mach("Safe minimum" // c_null_char)
+        bignum = 1.0_${K}$ / smlnum
+    end if
+
+    ! Test the input parameters
+    if ((options%Fact /= DOFACT .and. options%Fact /= SamePattern .and. &
+         options%Fact /= SamePattern_SameRowPerm .and. &
+         options%Fact /= FACTORED) .or. &
+        (options%Trans /= NOTRANS .and. options%Trans /= TRANS .and. &
+         options%Trans /= CONJ) .or. &
+        (options%Equil /= NO .and. options%Equil /= YES)) then
+        info = -1
+    else if (A%nrow /= A%ncol .or. A%nrow < 0 .or. &
+             (A%Stype /= SLU_NC .and. A%Stype /= SLU_NR) .or. &
+             A%Dtype /= ${SLU_DTYPE}$ .or. A%Mtype /= SLU_GE) then
+        info = -2
+    else if (options%Fact == FACTORED .and. &
+             .not. (rowequ .or. colequ .or. equed(1) == 'N')) then
+        info = -6
+    else
+        if (rowequ) then
+            rcmin = bignum
+            rcmax = 0.0_${K}$
+            do j = 0, int(A%nrow, c_int) - 1
+                rcmin = min(rcmin, R(j))
+                rcmax = max(rcmax, R(j))
+            end do
+            if (rcmin <= 0.0_${K}$) then
+                info = -7
+            else if (A%nrow > 0) then
+                rowcnd = max(rcmin, smlnum) / min(rcmax, bignum)
+            else
+                rowcnd = 1.0_${K}$
+            end if
+        end if
+        if (colequ .and. info == 0) then
+            rcmin = bignum
+            rcmax = 0.0_${K}$
+            do j = 0, int(A%nrow, c_int) - 1
+                rcmin = min(rcmin, C(j))
+                rcmax = max(rcmax, C(j))
+            end do
+            if (rcmin <= 0.0_${K}$) then
+                info = -8
+            else if (A%nrow > 0) then
+                colcnd = max(rcmin, smlnum) / min(rcmax, bignum)
+            else
+                colcnd = 1.0_${K}$
+            end if
+        end if
+        if (info == 0) then
+            if (lwork < -1) then
+                info = -12
+            else if (B%ncol < 0 .or. Bstore%lda < max(0_int_t, A%nrow) .or. &
+                     B%Stype /= SLU_DN .or. B%Dtype /= ${SLU_DTYPE}$ .or. &
+                     B%Mtype /= SLU_GE) then
+                info = -13
+            else if (X%ncol < 0 .or. Xstore%lda < max(0_int_t, A%nrow) .or. &
+                     (B%ncol /= 0 .and. B%ncol /= X%ncol) .or. &
+                     X%Stype /= SLU_DN .or. X%Dtype /= ${SLU_DTYPE}$ .or. &
+                     X%Mtype /= SLU_GE) then
+                info = -14
+            end if
+        end if
+    end if
+    if (info /= 0) then
+        ii = int(-info, c_int)
+        call input_error("${P}$gsisx" // c_null_char, ii)
+        return
+    end if
+
+    ! Initialization for factor parameters
+    panel_size = sp_ienv(1_c_int)
+    relax = sp_ienv(2_c_int)
+
+    call c_f_pointer(stat%utime, utime, [NPHASES])
+    utime(0:NPHASES-1) => utime
+
+    ! Convert A to SLU_NC format when necessary.
+    if (A%Stype == SLU_NR) then
+        call c_f_pointer(A%Store, Astore_nr)
+        call c_f_pointer(Astore_nr%nzval, nzval, [max(Astore_nr%nnz, 1_int_t)])
+        call c_f_pointer(Astore_nr%colind, rowind, [max(Astore_nr%nnz, 1_int_t)])
+        call c_f_pointer(Astore_nr%rowptr, colptr, [A%nrow + 1])
+        call ${P}$Create_CompCol_Matrix(AA_local, int(A%ncol, c_int), &
+                                        int(A%nrow, c_int), Astore_nr%nnz, &
+                                        nzval, rowind, colptr, SLU_NC, &
+                                        A%Dtype, A%Mtype)
+        AA => AA_local
+        if (notran) then  ! Reverse the transpose argument.
+            trant = TRANS
+            notran = .false.
+        else
+            trant = NOTRANS
+            notran = .true.
+        end if
+    else  ! A%Stype == SLU_NC
+        trant = options%Trans
+        AA => A
+    end if
+
+    if (nofact) then
+        call c_f_pointer(AA%Store, Astore_nc)
+        nnz = Astore_nc%nnz
+        call c_f_pointer(Astore_nc%colptr, colptr, [n + 1])
+        colptr(0:n) => colptr
+        call c_f_pointer(Astore_nc%rowind, rowind, [max(nnz, 1_int_t)])
+        rowind(0:max(nnz, 1_int_t)-1) => rowind
+        call c_f_pointer(Astore_nc%nzval, nzval, [max(nnz, 1_int_t)])
+        nzval(0:max(nnz, 1_int_t)-1) => nzval
+
+        if (mc64) then
+            t0 = SuperLU_timer_()
+            allocate(perm(0:max(n - 1, 0)))
+
+            info1 = ${P}$ldperm(5_c_int, n, nnz, colptr, rowind, nzval, perm, R, C)
+
+            if (info1 /= 0) then  ! MC64 fails, call dgsequ() later
+                mc64 = .false.
+                deallocate(perm)
+            else
+                if (equil) then
+                    rowequ = .true.
+                    colequ = .true.
+                    do i = 0, n - 1
+                        R(i) = c_exp(R(i))
+                        C(i) = c_exp(C(i))
+                    end do
+                    ! scale the matrix
+                    do j = 0, n - 1
+                        do k = colptr(j), colptr(j + 1) - 1
+                            nzval(k) = nzval(k) * (R(rowind(k)) * C(j))
+                        end do
+                    end do
+                    equed(1) = 'B'
+                end if
+
+                ! permute the matrix
+                do j = 0, n - 1
+                    do k = colptr(j), colptr(j + 1) - 1
+                        rowind(k) = perm(rowind(k))
+                    end do
+                end do
+            end if
+            utime(PH_EQUIL) = SuperLU_timer_() - t0
+        end if
+
+        if ((.not. mc64) .and. equil) then  ! Only perform equilibration, no row perm
+            t0 = SuperLU_timer_()
+            ! Compute row and column scalings to equilibrate the matrix A.
+            call ${P}$gsequ(AA, R, C, rowcnd, colcnd, amax, info1)
+
+            if (info1 == 0) then
+                ! Equilibrate matrix A.
+                call ${P}$laqgs(AA, R, C, rowcnd, colcnd, amax, equed)
+                rowequ = (equed(1) == 'R' .or. equed(1) == 'B')
+                colequ = (equed(1) == 'C' .or. equed(1) == 'B')
+            end if
+            utime(PH_EQUIL) = SuperLU_timer_() - t0
+        end if
+    end if
+
+    if (nofact) then
+        t0 = SuperLU_timer_()
+        permc_spec = options%ColPerm
+        if (permc_spec /= MY_PERMC .and. options%Fact == DOFACT) then
+            call get_perm_c(permc_spec, AA, perm_c)
+        end if
+        utime(COLPERM) = SuperLU_timer_() - t0
+
+        t0 = SuperLU_timer_()
+        call sp_preorder(options, AA, perm_c, etree, AC)
+        utime(ETREE_PH) = SuperLU_timer_() - t0
+
+        ! Compute the LU factorization of A*Pc.
+        t0 = SuperLU_timer_()
+        call ${P}$gsitrf(options, AC, relax, panel_size, etree, work, lwork, &
+                         perm_c, perm_r, L, U, Glu, stat, info)
+        utime(FACT) = SuperLU_timer_() - t0
+
+        if (lwork == -1) then
+            mem_usage%total_needed = real(info - A%ncol, c_float)
+            ! cleanup prior to returning
+            if (allocated(perm)) deallocate(perm)
+            call Destroy_CompCol_Permuted(AC)
+            if (A%Stype == SLU_NR) then
+                call Destroy_SuperMatrix_Store(AA_local)
+            end if
+            return
+        end if
+
+        if (mc64) then  ! Fold MC64's perm[] into perm_r[].
+            call c_f_pointer(AA%Store, Astore_nc)
+            nnz = Astore_nc%nnz
+            call c_f_pointer(Astore_nc%rowind, rowind, [max(nnz, 1_int_t)])
+            rowind(0:max(nnz, 1_int_t)-1) => rowind
+
+            allocate(perm_tmp(0:max(2 * n - 1, 0)))
+            do i = 0, n - 1
+                perm_tmp(i) = perm_r(perm(i))
+            end do
+            do i = 0, n - 1
+                perm_r(i) = perm_tmp(i)
+                perm_tmp(n + perm(i)) = i
+            end do
+
+            ! Restore A's original row indices.
+            do k = 0, nnz - 1
+                rowind(k) = perm_tmp(n + rowind(k))
+            end do
+
+            deallocate(perm, perm_tmp)
+        end if
+    end if
+
+    if (options%PivotGrowth /= 0) then
+        if (info > 0) then
+            ! cleanup prior to returning
+            if (nofact) then
+                call Destroy_CompCol_Permuted(AC)
+            end if
+            if (A%Stype == SLU_NR) then
+                call Destroy_SuperMatrix_Store(AA_local)
+            end if
+            return
+        end if
+
+        ! Compute the reciprocal pivot growth factor recip_pivot_growth.
+        recip_pivot_growth = ${P}$PivotGrowth(int(A%ncol, c_int), AA, perm_c, L, U)
+    end if
+
+    if (options%ConditionNumber /= 0) then
+        ! Estimate the reciprocal of the condition number of A.
+        t0 = SuperLU_timer_()
+        if (notran) then
+            norm(1) = '1'
+        else
+            norm(1) = 'I'
+        end if
+        norm(2) = c_null_char
+        anorm = ${P}$langs(norm, AA)
+        call ${P}$gscon(norm, L, U, anorm, rcond, stat, info1)
+        utime(RCOND_PH) = SuperLU_timer_() - t0
+    end if
+
+    if (nrhs > 0) then  ! Solve the system
+        call c_f_pointer(Bstore%nzval, Bmat, [int(ldb, int_t) * int(nrhs, int_t)])
+        Bmat(0:int(ldb, int_t)*int(nrhs, int_t)-1) => Bmat
+        call c_f_pointer(Xstore%nzval, Xmat, [int(ldx, int_t) * int(nrhs, int_t)])
+        Xmat(0:int(ldx, int_t)*int(nrhs, int_t)-1) => Xmat
+
+        ! Scale and permute the right-hand side if equilibration was performed.
+        if (notran) then
+            if (rowequ) then
+                do j = 0, nrhs - 1
+                    do i = 0, n - 1
+                        Bmat(i + int(j, int_t) * int(ldb, int_t)) = &
+                            Bmat(i + int(j, int_t) * int(ldb, int_t)) * R(i)
+                    end do
+                end do
+            end if
+        else if (colequ) then
+            do j = 0, nrhs - 1
+                do i = 0, n - 1
+                    Bmat(i + int(j, int_t) * int(ldb, int_t)) = &
+                        Bmat(i + int(j, int_t) * int(ldb, int_t)) * C(i)
+                end do
+            end do
+        end if
+
+        ! Compute the solution matrix X.
+        do j = 0, nrhs - 1  ! Save a copy of the right hand sides
+            do i = 0, int(B%nrow, c_int) - 1
+                Xmat(i + int(j, int_t) * int(ldx, int_t)) = &
+                    Bmat(i + int(j, int_t) * int(ldb, int_t))
+            end do
+        end do
+
+        t0 = SuperLU_timer_()
+        call ${P}$gstrs(trant, L, U, perm_c, perm_r, X, stat, info1)
+        utime(SOLVE) = SuperLU_timer_() - t0
+
+        ! Transform the solution matrix X to a solution of the original system.
+        if (notran) then
+            if (colequ) then
+                do j = 0, nrhs - 1
+                    do i = 0, n - 1
+                        Xmat(i + int(j, int_t) * int(ldx, int_t)) = &
+                            Xmat(i + int(j, int_t) * int(ldx, int_t)) * C(i)
+                    end do
+                end do
+            end if
+        else  ! transposed system
+            if (rowequ) then
+                do j = 0, nrhs - 1
+                    do i = 0, int(A%nrow, c_int) - 1
+                        Xmat(i + int(j, int_t) * int(ldx, int_t)) = &
+                            Xmat(i + int(j, int_t) * int(ldx, int_t)) * R(i)
+                    end do
+                end do
+            end if
+        end if
+    end if
+
+    if (options%ConditionNumber /= 0) then
+        ! The matrix is singular to working precision.
+        if (rcond < ${P}$mach("E" // c_null_char) .and. info == 0) then
+            info = A%ncol + 1
+        end if
+    end if
+
+    if (nofact) then
+        info1 = ilu_${P}$QuerySpace(L, U, mem_usage)
+        call Destroy_CompCol_Permuted(AC)
+    end if
+    if (A%Stype == SLU_NR) then
+        call Destroy_SuperMatrix_Store(AA_local)
+    end if
+end subroutine ${P}$gsisx

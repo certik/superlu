@@ -1,0 +1,183 @@
+#:if CMPLX
+#:stop "ilu_xcopy_to_ucol.fypp: TODO complex"
+#:endif
+!> Translation of SRC/ilu_${P}$copy_to_ucol.c.
+!>
+!> ilu_${P}$copy_to_ucol: gather a computed column of U from SPA dense[*] to
+!> global ucol[*], applying primary and secondary dropping rules.
+
+integer(c_int) function ilu_${P}$copy_to_ucol(jcol, nseg, segrep, repfnz, &
+                                              perm_r, dense, drop_rule, milu, &
+                                              drop_tol, quota, sum, nnzUj, &
+                                              Glu, work) &
+        bind(C, name="ilu_${P}$copy_to_ucol") result(res)
+    use iso_c_binding, only: c_int, c_null_char, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t, blasint
+    use superlu_types, only: GlobalLU_t, SLU_EMPTY, MT_UCOL => UCOL, &
+                             MT_USUB => USUB, NODROP, &
+                             DROP_SECONDARY, DROP_INTERP, SILU, SMILU_1, &
+                             SMILU_2, SMILU_3
+    use superlu_blas, only: ${P}$copy
+    use superlu_api, only: ${P}$mach, ${P}$LUMemXpand, ${P}$qselect
+    implicit none
+
+    integer(c_int), value :: jcol, nseg
+    integer(c_int) :: segrep(0:*), repfnz(0:*), perm_r(0:*)
+    ${T}$ :: dense(0:*)
+    integer(c_int), value :: drop_rule, milu
+    real(${K}$), value :: drop_tol
+    integer(c_int), value :: quota
+    ${T}$ :: sum
+    integer(c_int) :: nnzUj
+    type(GlobalLU_t) :: Glu
+    ${T}$ :: work(0:*)
+
+    integer(c_int) :: ksub, krep, ksupno, kfnz, segsze
+    integer(c_int) :: i, k, n
+    integer(c_int) :: fsupc, irow, jsupno
+    integer(int_t) :: isub, new_next, nextu, mem_error, nzumax, ii, m0
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:), usub(:), xusub(:)
+    ${T}$, pointer, contiguous :: ucol(:)
+    integer(blasint) :: m
+    integer(blasint) :: i_1
+    real(${K}$) :: d_max, d_min, tmp, tol
+    ${T}$, parameter :: zero = 0.0_${K}$
+
+    i_1 = 1
+    d_max = 0.0_${K}$
+    d_min = 1.0_${K}$ / ${P}$mach("Safe minimum" // c_null_char)
+
+    n = Glu%n
+    nzumax = Glu%nzumax
+    call c_f_pointer(Glu%xsup, xsup, [n + 1])
+    xsup(0:n) => xsup
+    call c_f_pointer(Glu%supno, supno, [n + 1])
+    supno(0:n) => supno
+    call c_f_pointer(Glu%lsub, lsub, [Glu%nzlmax])
+    lsub(0:Glu%nzlmax-1) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [n + 1])
+    xlsub(0:n) => xlsub
+    call c_f_pointer(Glu%ucol, ucol, [nzumax])
+    ucol(0:nzumax-1) => ucol
+    call c_f_pointer(Glu%usub, usub, [nzumax])
+    usub(0:nzumax-1) => usub
+    call c_f_pointer(Glu%xusub, xusub, [n + 1])
+    xusub(0:n) => xusub
+
+    sum = zero
+    if (drop_rule == NODROP) then
+        drop_tol = -1.0_${K}$
+        quota = Glu%n
+    end if
+
+    jsupno = supno(jcol)
+    nextu = xusub(jcol)
+    k = nseg - 1
+    do ksub = 0, nseg - 1
+        krep = segrep(k)
+        k = k - 1
+        ksupno = supno(krep)
+
+        if (ksupno /= jsupno) then  ! Should go into ucol[]
+            kfnz = repfnz(krep)
+            if (kfnz /= SLU_EMPTY) then  ! Nonzero U-segment
+                fsupc = xsup(ksupno)
+                isub = xlsub(fsupc) + kfnz - fsupc
+                segsze = krep - kfnz + 1
+
+                new_next = nextu + segsze
+                do while (new_next > nzumax)
+                    mem_error = ${P}$LUMemXpand(jcol, nextu, MT_UCOL, nzumax, Glu)
+                    if (mem_error /= 0) then
+                        res = int(mem_error, c_int)
+                        return
+                    end if
+                    call c_f_pointer(Glu%ucol, ucol, [nzumax])
+                    ucol(0:nzumax-1) => ucol
+                    mem_error = ${P}$LUMemXpand(jcol, nextu, MT_USUB, nzumax, Glu)
+                    if (mem_error /= 0) then
+                        res = int(mem_error, c_int)
+                        return
+                    end if
+                    call c_f_pointer(Glu%usub, usub, [nzumax])
+                    usub(0:nzumax-1) => usub
+                    call c_f_pointer(Glu%lsub, lsub, [Glu%nzlmax])
+                    lsub(0:Glu%nzlmax-1) => lsub
+                end do
+
+                do i = 0, segsze - 1
+                    irow = int(lsub(isub), c_int)
+                    isub = isub + 1
+                    tmp = abs(dense(irow))
+
+                    ! first dropping rule
+                    if (quota > 0 .and. tmp >= drop_tol) then
+                        if (tmp > d_max) d_max = tmp
+                        if (tmp < d_min) d_min = tmp
+                        usub(nextu) = perm_r(irow)
+                        ucol(nextu) = dense(irow)
+                        nextu = nextu + 1
+                    else
+                        select case (milu)
+                        case (SMILU_1, SMILU_2)
+                            sum = sum + dense(irow)
+                        case (SMILU_3)
+                            sum = sum + tmp
+                        case default
+                            ! SILU: do nothing
+                        end select
+                    end if
+                    dense(irow) = zero
+                end do
+            end if
+        end if
+    end do
+
+    xusub(jcol + 1) = nextu  ! Close U[*,jcol]
+    m = int(xusub(jcol + 1) - xusub(jcol), blasint)
+
+    ! second dropping rule
+    if (iand(drop_rule, DROP_SECONDARY) /= 0 .and. m > quota) then
+        tol = d_max
+        m0 = xusub(jcol) + int(m, int_t) - 1
+
+        if (quota > 0) then
+            if (iand(drop_rule, DROP_INTERP) /= 0) then
+                d_max = 1.0_${K}$ / d_max
+                d_min = 1.0_${K}$ / d_min
+                tol = 1.0_${K}$ / (d_max + (d_min - d_max) * quota / m)
+            else
+                call ${P}$copy(m, ucol(xusub(jcol):), i_1, work, i_1)
+                tol = ${P}$qselect(int(m, c_int), work, quota)
+            end if
+        end if
+
+        ii = xusub(jcol)
+        do while (ii <= m0)
+            if (abs(ucol(ii)) <= tol) then
+                select case (milu)
+                case (SMILU_1, SMILU_2)
+                    sum = sum + ucol(ii)
+                case (SMILU_3)
+                    sum = sum + abs(ucol(ii))
+                case default
+                    ! SILU: do nothing
+                end select
+                ucol(ii) = ucol(m0)
+                usub(ii) = usub(m0)
+                m0 = m0 - 1
+                m = m - 1
+                xusub(jcol + 1) = xusub(jcol + 1) - 1
+                cycle
+            end if
+            ii = ii + 1
+        end do
+    end if
+
+    if (milu == SMILU_2) sum = abs(sum)
+
+    nnzUj = nnzUj + int(m, c_int)
+
+    res = 0
+end function ilu_${P}$copy_to_ucol

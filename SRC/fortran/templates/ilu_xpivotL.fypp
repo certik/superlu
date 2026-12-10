@@ -1,0 +1,225 @@
+#:if CMPLX
+#:stop "ilu_xpivotL.fypp: TODO complex"
+#:endif
+!> Translation of SRC/ilu_${P}$pivotL.c.
+!>
+!> ilu_${P}$pivotL: performs numerical pivoting on the current column of L
+!> and the CDIV operation, with MILU diagonal modification.
+
+integer(c_int) function ilu_${P}$pivotL(jcol, u, usepr, perm_r, diagind, &
+                                        swap, iswap, marker, pivrow, &
+                                        fill_tol, milu, drop_sum, Glu, stat) &
+        bind(C, name="ilu_${P}$pivotL") result(info)
+    use iso_c_binding, only: c_int, c_float, c_null_char, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: GlobalLU_t, SuperLUStat_t, SLU_EMPTY, FACT, &
+                             NPHASES, SILU, SMILU_1, SMILU_2, SMILU_3
+    use superlu_api, only: superlu_abort_and_exit
+    implicit none
+
+    integer(c_int), value :: jcol
+    real(${K}$), value :: u
+    integer(c_int) :: usepr
+    integer(c_int) :: perm_r(0:*)
+    integer(c_int), value :: diagind
+    integer(c_int) :: swap(0:*), iswap(0:*), marker(0:*)
+    integer(c_int) :: pivrow
+    real(${K}$), value :: fill_tol
+    integer(c_int), value :: milu
+    ${T}$, value :: drop_sum
+    type(GlobalLU_t) :: Glu
+    type(SuperLUStat_t) :: stat
+
+    integer(c_int) :: n, fsupc, nsupc, nsupr
+    integer(int_t) :: lptr, lu_sup_off, lu_col_off, itemp_l
+    integer(c_int) :: pivptr, old_pivptr, diag, ptr0
+    real(${K}$) :: pivmax, rtemp, thresh
+    ${T}$ :: temp
+    integer(c_int) :: isub, icol, k, t1, t2, t
+    integer(int_t) :: itemp_idx
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:), xlusup(:)
+    ${T}$, pointer :: lusup(:)
+    real(c_float), pointer :: ops(:)
+
+    ! Initialize pointers
+    n = Glu%n
+    call c_f_pointer(Glu%xsup, xsup, [n + 1])
+    xsup(0:n) => xsup
+    call c_f_pointer(Glu%supno, supno, [n + 1])
+    supno(0:n) => supno
+    call c_f_pointer(Glu%lsub, lsub, [Glu%nzlmax])
+    lsub(0:Glu%nzlmax-1) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [n + 1])
+    xlsub(0:n) => xlsub
+    call c_f_pointer(Glu%lusup, lusup, [Glu%nzlumax])
+    lusup(0:Glu%nzlumax-1) => lusup
+    call c_f_pointer(Glu%xlusup, xlusup, [n + 1])
+    xlusup(0:n) => xlusup
+    call c_f_pointer(stat%ops, ops, [NPHASES])
+    ops(0:NPHASES-1) => ops
+
+    fsupc = xsup(supno(jcol))
+    nsupc = jcol - fsupc  ! excluding jcol; nsupc >= 0
+    lptr = xlsub(fsupc)
+    nsupr = int(xlsub(fsupc + 1) - lptr, c_int)
+    lu_sup_off = xlusup(fsupc)  ! start of the current supernode
+    lu_col_off = xlusup(jcol)   ! start of jcol in the supernode
+
+    ! Determine the largest abs numerical value for partial pivoting;
+    ! Also search for user-specified pivot, and diagonal element.
+    pivmax = -1.0_${K}$
+    pivptr = nsupc
+    diag = SLU_EMPTY
+    old_pivptr = nsupc
+    ptr0 = SLU_EMPTY
+    do isub = nsupc, nsupr - 1
+        if (marker(lsub(lptr + isub)) > jcol) cycle  ! do not overlap later relaxed snode
+
+        select case (milu)
+        case (SMILU_1)
+            rtemp = abs(lusup(lu_col_off + isub) + drop_sum)
+        case (SMILU_2, SMILU_3)
+            ! In this case, drop_sum contains the sum of the abs. value
+            rtemp = abs(lusup(lu_col_off + isub))
+        case default
+            rtemp = abs(lusup(lu_col_off + isub))
+        end select
+        if (rtemp > pivmax) then
+            pivmax = rtemp
+            pivptr = isub
+        end if
+        if (usepr /= 0) then
+            if (lsub(lptr + isub) == pivrow) old_pivptr = isub
+        end if
+        if (lsub(lptr + isub) == diagind) diag = isub
+        if (ptr0 == SLU_EMPTY) ptr0 = isub
+    end do
+
+    if (milu == SMILU_2 .or. milu == SMILU_3) pivmax = pivmax + drop_sum
+
+    ! Test for singularity
+    if (pivmax < 0.0_${K}$) then
+        call superlu_abort_and_exit("[0]: matrix is singular" // c_null_char)
+    end if
+    if (pivmax == 0.0_${K}$) then
+        if (diag /= SLU_EMPTY) then
+            pivptr = diag
+            pivrow = int(lsub(lptr + pivptr), c_int)
+        else if (ptr0 /= SLU_EMPTY) then
+            pivptr = ptr0
+            pivrow = int(lsub(lptr + pivptr), c_int)
+        else
+            ! look for the first row which does not belong to any later supernodes
+            do icol = jcol, n - 1
+                if (marker(swap(icol)) <= jcol) exit
+            end do
+            if (icol >= n) then
+                call superlu_abort_and_exit("[1]: matrix is singular" // c_null_char)
+            end if
+
+            pivrow = swap(icol)
+
+            ! pick up the pivot row
+            do isub = nsupc, nsupr - 1
+                if (lsub(lptr + isub) == pivrow) then
+                    pivptr = isub
+                    exit
+                end if
+            end do
+        end if
+        pivmax = fill_tol
+        lusup(lu_col_off + pivptr) = pivmax
+        usepr = 0
+        info = jcol + 1
+    else
+        thresh = u * pivmax
+
+        ! Choose appropriate pivotal element by our policy.
+        if (usepr /= 0) then
+            select case (milu)
+            case (SMILU_1)
+                rtemp = abs(lusup(lu_col_off + old_pivptr) + drop_sum)
+            case (SMILU_2, SMILU_3)
+                rtemp = abs(lusup(lu_col_off + old_pivptr)) + drop_sum
+            case default
+                rtemp = abs(lusup(lu_col_off + old_pivptr))
+            end select
+            if (rtemp /= 0.0_${K}$ .and. rtemp >= thresh) then
+                pivptr = old_pivptr
+            else
+                usepr = 0
+            end if
+        end if
+        if (usepr == 0) then
+            ! Use diagonal pivot?
+            if (diag >= 0) then  ! diagonal exists
+                select case (milu)
+                case (SMILU_1)
+                    rtemp = abs(lusup(lu_col_off + diag) + drop_sum)
+                case (SMILU_2, SMILU_3)
+                    rtemp = abs(lusup(lu_col_off + diag)) + drop_sum
+                case default
+                    rtemp = abs(lusup(lu_col_off + diag))
+                end select
+                if (rtemp /= 0.0_${K}$ .and. rtemp >= thresh) pivptr = diag
+            end if
+            pivrow = int(lsub(lptr + pivptr), c_int)
+        end if
+        info = 0
+
+        ! Reset the diagonal
+        select case (milu)
+        case (SMILU_1)
+            lusup(lu_col_off + pivptr) = lusup(lu_col_off + pivptr) + drop_sum
+        case (SMILU_2, SMILU_3)
+            if (lusup(lu_col_off + pivptr) >= 0.0_${K}$) then
+                lusup(lu_col_off + pivptr) = lusup(lu_col_off + pivptr) + drop_sum
+            else
+                lusup(lu_col_off + pivptr) = lusup(lu_col_off + pivptr) - drop_sum
+            end if
+        case default
+            ! SILU: do nothing
+        end select
+    end if
+
+    ! Record pivot row
+    perm_r(pivrow) = jcol
+    if (jcol < n - 1) then
+        t1 = iswap(pivrow)
+        t2 = jcol
+        if (t1 /= t2) then
+            t = swap(t1)
+            swap(t1) = swap(t2)
+            swap(t2) = t
+            t1 = swap(t1)
+            t2 = t
+            t = iswap(t1)
+            iswap(t1) = iswap(t2)
+            iswap(t2) = t
+        end if
+    end if
+
+    ! Interchange row subscripts
+    if (pivptr /= nsupc) then
+        itemp_idx = lsub(lptr + pivptr)
+        lsub(lptr + pivptr) = lsub(lptr + nsupc)
+        lsub(lptr + nsupc) = itemp_idx
+
+        ! Interchange numerical values as well, for the whole snode
+        do icol = 0, nsupc
+            itemp_l = int(pivptr, int_t) + int(icol, int_t) * int(nsupr, int_t)
+            temp = lusup(lu_sup_off + itemp_l)
+            lusup(lu_sup_off + itemp_l) = &
+                lusup(lu_sup_off + int(nsupc, int_t) + int(icol, int_t) * int(nsupr, int_t))
+            lusup(lu_sup_off + int(nsupc, int_t) + int(icol, int_t) * int(nsupr, int_t)) = temp
+        end do
+    end if
+
+    ! cdiv operation
+    ops(FACT) = ops(FACT) + real(nsupr - nsupc, c_float)
+    temp = 1.0_${K}$ / lusup(lu_col_off + nsupc)
+    do k = nsupc + 1, nsupr - 1
+        lusup(lu_col_off + k) = lusup(lu_col_off + k) * temp
+    end do
+end function ilu_${P}$pivotL

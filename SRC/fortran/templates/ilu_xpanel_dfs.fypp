@@ -1,0 +1,158 @@
+#:if CMPLX
+#:stop "ilu_xpanel_dfs.fypp: TODO complex"
+#:endif
+!> Translation of SRC/ilu_${P}$panel_dfs.c.
+!>
+!> ilu_${P}$panel_dfs: performs a symbolic factorization on a panel of columns
+!> [jcol, jcol+w) and records the maximum absolute value in each column.
+
+subroutine ilu_${P}$panel_dfs(m, w, jcol, A, perm_r, nseg, dense, amax, &
+                              panel_lsub, segrep, repfnz, marker, parent, &
+                              xplore, Glu) bind(C, name="ilu_${P}$panel_dfs")
+    use iso_c_binding, only: c_int, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: SuperMatrix, NCPformat, GlobalLU_t, SLU_EMPTY
+    implicit none
+
+    integer(c_int), value :: m, w, jcol
+    type(SuperMatrix) :: A
+    integer(c_int) :: perm_r(0:*)
+    integer(c_int) :: nseg
+    ${T}$ :: dense(0:*)
+    real(${K}$) :: amax(0:*)
+    integer(c_int) :: panel_lsub(0:*), segrep(0:*), repfnz(0:*)
+    integer(c_int) :: marker(0:*), parent(0:*)
+    integer(int_t) :: xplore(0:*)
+    type(GlobalLU_t) :: Glu
+
+    type(NCPformat), pointer :: Astore
+    ${T}$, pointer :: a_val(:)
+    integer(int_t), pointer :: asub(:), xa_begin(:), xa_end(:)
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:)
+    integer(c_int) :: krep, chperm, chmark, chrep, oldrep, kchild, myfnz
+    integer(c_int) :: krow, kmark, kperm, kpar, jj, n
+    integer(int_t) :: xdfs, maxdfs, k, nextl_col
+    integer(c_int) :: col_off, amax_idx
+    real(${K}$) :: tmp
+
+    ! Initialize pointers
+    n = Glu%n
+    call c_f_pointer(A%Store, Astore)
+    call c_f_pointer(Astore%nzval, a_val, [Astore%nnz])
+    a_val(0:Astore%nnz-1) => a_val
+    call c_f_pointer(Astore%rowind, asub, [Astore%nnz])
+    asub(0:Astore%nnz-1) => asub
+    call c_f_pointer(Astore%colbeg, xa_begin, [A%ncol])
+    xa_begin(0:A%ncol-1) => xa_begin
+    call c_f_pointer(Astore%colend, xa_end, [A%ncol])
+    xa_end(0:A%ncol-1) => xa_end
+
+    call c_f_pointer(Glu%xsup, xsup, [n + 1])
+    xsup(0:n) => xsup
+    call c_f_pointer(Glu%supno, supno, [n + 1])
+    supno(0:n) => supno
+    call c_f_pointer(Glu%lsub, lsub, [Glu%nzlmax])
+    lsub(0:Glu%nzlmax-1) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [n + 1])
+    xlsub(0:n) => xlsub
+
+    nseg = 0
+    col_off = 0
+    amax_idx = 0
+
+    ! For each column in the panel
+    do jj = jcol, jcol + w - 1
+        nextl_col = int(jj - jcol, int_t) * int(m, int_t)
+
+        amax(amax_idx) = 0.0_${K}$
+        ! For each nonz in A[*,jj] do dfs
+        do k = xa_begin(jj), xa_end(jj) - 1
+            krow = int(asub(k), c_int)
+            tmp = abs(a_val(k))
+            if (tmp > amax(amax_idx)) amax(amax_idx) = tmp
+            dense(col_off + krow) = a_val(k)
+            kmark = marker(krow)
+            if (kmark == jj) cycle  ! krow visited before
+
+            ! For each unmarked nbr krow of jj
+            marker(krow) = jj
+            kperm = perm_r(krow)
+
+            if (kperm == SLU_EMPTY) then
+                panel_lsub(nextl_col) = krow  ! krow is indexed into A
+                nextl_col = nextl_col + 1
+            else
+                ! krow is in U: if its supernode-rep krep has been explored,
+                ! update repfnz[*]
+                krep = xsup(supno(kperm) + 1) - 1
+                myfnz = repfnz(col_off + krep)
+
+                if (myfnz /= SLU_EMPTY) then  ! Representative visited before
+                    if (myfnz > kperm) repfnz(col_off + krep) = kperm
+                else
+                    ! Otherwise, perform dfs starting at krep
+                    oldrep = SLU_EMPTY
+                    parent(krep) = oldrep
+                    repfnz(col_off + krep) = kperm
+                    xdfs = xlsub(xsup(supno(krep)))
+                    maxdfs = xlsub(krep + 1)
+
+                    do
+                        ! For each unmarked kchild of krep
+                        do while (xdfs < maxdfs)
+                            kchild = int(lsub(xdfs), c_int)
+                            xdfs = xdfs + 1
+                            chmark = marker(kchild)
+
+                            if (chmark /= jj) then  ! Not reached yet
+                                marker(kchild) = jj
+                                chperm = perm_r(kchild)
+
+                                ! Case kchild is in L: place it in L[*,j]
+                                if (chperm == SLU_EMPTY) then
+                                    panel_lsub(nextl_col) = kchild
+                                    nextl_col = nextl_col + 1
+                                else
+                                    ! Case kchild is in U
+                                    chrep = xsup(supno(chperm) + 1) - 1
+                                    myfnz = repfnz(col_off + chrep)
+                                    if (myfnz /= SLU_EMPTY) then  ! Visited before
+                                        if (myfnz > chperm) repfnz(col_off + chrep) = chperm
+                                    else
+                                        ! Cont. dfs at snode-rep of kchild
+                                        xplore(krep) = xdfs
+                                        oldrep = krep
+                                        krep = chrep  ! Go deeper down G(L)
+                                        parent(krep) = oldrep
+                                        repfnz(col_off + krep) = chperm
+                                        xdfs = xlsub(xsup(supno(krep)))
+                                        maxdfs = xlsub(krep + 1)
+                                    end if
+                                end if
+                            end if
+                        end do
+
+                        ! krow has no more unexplored nbrs:
+                        ! Place snode-rep krep in postorder DFS, if seen for first time.
+                        ! Backtrack dfs to its parent.
+                        if (marker(m + krep) < jcol) then
+                            segrep(nseg) = krep
+                            nseg = nseg + 1
+                            marker(m + krep) = jj
+                        end if
+
+                        kpar = parent(krep)  ! Pop stack, mimic recursion
+                        if (kpar == SLU_EMPTY) exit  ! dfs done
+                        krep = kpar
+                        xdfs = xplore(krep)
+                        maxdfs = xlsub(krep + 1)
+                    end do
+                end if
+            end if
+        end do
+
+        col_off = col_off + m  ! Move to next column
+        amax_idx = amax_idx + 1
+    end do
+end subroutine ilu_${P}$panel_dfs

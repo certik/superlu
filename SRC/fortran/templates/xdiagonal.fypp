@@ -1,0 +1,155 @@
+#:if CMPLX
+#:stop "xdiagonal.fypp: TODO complex"
+#:endif
+!> Translation of SRC/${P}$diagonal.c.
+!>
+!> Auxiliary routines to work with diagonal elements:
+!>   ${P}$fill_diag: fill explicit zeros on missing diagonal entries.
+!>   ${P}$dominate:  make the matrix diagonally dominant.
+
+integer(c_int) function ${P}$fill_diag(n, Astore) bind(C, name="${P}$fill_diag") result(fill)
+    use iso_c_binding, only: c_int, c_size_t, c_ptr, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: NCformat
+    use superlu_api, only: doubleMalloc, intMalloc, superlu_free
+    implicit none
+
+    integer(c_int), value :: n
+    type(NCformat) :: Astore
+
+    ${T}$, pointer :: nzval(:), nzval_new(:)
+    integer(int_t), pointer :: rowind(:), colptr(:), rowind_new(:)
+    type(c_ptr) :: nzval_old_ptr, rowind_old_ptr, nzval_new_ptr, rowind_new_ptr
+    integer(int_t) :: nnz, j, diag
+    integer(c_int) :: i
+    ${T}$, parameter :: zero = 0.0_${K}$
+
+    nzval_old_ptr = Astore%nzval
+    rowind_old_ptr = Astore%rowind
+    call c_f_pointer(Astore%colptr, colptr, [n + 1])
+    colptr(0:n) => colptr
+    nnz = colptr(n)
+    call c_f_pointer(nzval_old_ptr, nzval, [nnz])
+    nzval(0:nnz-1) => nzval
+    call c_f_pointer(rowind_old_ptr, rowind, [nnz])
+    rowind(0:nnz-1) => rowind
+
+    fill = 0
+    do i = 0, n - 1
+        diag = -1
+        do j = colptr(i), colptr(i + 1) - 1
+            if (rowind(j) == i) diag = j
+        end do
+        if (diag < 0) fill = fill + 1
+    end do
+
+    if (fill /= 0) then
+        nzval_new_ptr = doubleMalloc(int(nnz + fill, c_size_t))
+        rowind_new_ptr = intMalloc(nnz + int(fill, int_t))
+        call c_f_pointer(nzval_new_ptr, nzval_new, [nnz + fill])
+        nzval_new(0:nnz+fill-1) => nzval_new
+        call c_f_pointer(rowind_new_ptr, rowind_new, [nnz + fill])
+        rowind_new(0:nnz+fill-1) => rowind_new
+
+        fill = 0
+        do i = 0, n - 1
+            diag = -1
+            do j = colptr(i) - fill, colptr(i + 1) - 1
+                rowind_new(j + fill) = rowind(j)
+                if (rowind_new(j + fill) == i) diag = j
+                nzval_new(j + fill) = nzval(j)
+            end do
+            if (diag < 0) then
+                rowind_new(colptr(i + 1) + fill) = i
+                nzval_new(colptr(i + 1) + fill) = zero
+                fill = fill + 1
+            end if
+            colptr(i + 1) = colptr(i + 1) + fill
+        end do
+        Astore%nzval = nzval_new_ptr
+        Astore%rowind = rowind_new_ptr
+        call superlu_free(nzval_old_ptr)
+        call superlu_free(rowind_old_ptr)
+    end if
+    Astore%nnz = Astore%nnz + fill
+end function ${P}$fill_diag
+
+integer(c_int) function ${P}$dominate(n, Astore) bind(C, name="${P}$dominate") result(fill)
+    use iso_c_binding, only: c_int, c_size_t, c_ptr, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: NCformat
+    use superlu_api, only: doubleMalloc, intMalloc, superlu_free
+    implicit none
+
+    integer(c_int), value :: n
+    type(NCformat) :: Astore
+
+    ${T}$, pointer :: nzval(:), nzval_new(:)
+    integer(int_t), pointer :: rowind(:), colptr(:), rowind_new(:)
+    type(c_ptr) :: nzval_old_ptr, rowind_old_ptr, nzval_new_ptr, rowind_new_ptr
+    integer(int_t) :: nnz, i, j, diag
+    real(${K}$) :: s
+
+    nzval_old_ptr = Astore%nzval
+    rowind_old_ptr = Astore%rowind
+    call c_f_pointer(Astore%colptr, colptr, [n + 1])
+    colptr(0:n) => colptr
+    nnz = colptr(n)
+    call c_f_pointer(nzval_old_ptr, nzval, [nnz])
+    nzval(0:nnz-1) => nzval
+    call c_f_pointer(rowind_old_ptr, rowind, [nnz])
+    rowind(0:nnz-1) => rowind
+
+    fill = 0
+    do i = 0, n - 1
+        diag = -1
+        do j = colptr(i), colptr(i + 1) - 1
+            if (rowind(j) == i) diag = j
+        end do
+        if (diag < 0) fill = fill + 1
+    end do
+
+    if (fill /= 0) then
+        nzval_new_ptr = doubleMalloc(int(nnz + fill, c_size_t))
+        rowind_new_ptr = intMalloc(nnz + int(fill, int_t))
+        call c_f_pointer(nzval_new_ptr, nzval_new, [nnz + fill])
+        nzval_new(0:nnz+fill-1) => nzval_new
+        call c_f_pointer(rowind_new_ptr, rowind_new, [nnz + fill])
+        rowind_new(0:nnz+fill-1) => rowind_new
+
+        fill = 0
+        do i = 0, n - 1
+            s = 1.0e-6_${K}$
+            diag = -1
+            do j = colptr(i) - fill, colptr(i + 1) - 1
+                rowind_new(j + fill) = rowind(j)
+                if (rowind_new(j + fill) == i) diag = j
+                nzval_new(j + fill) = nzval(j)
+                s = s + abs(nzval_new(j + fill))
+            end do
+            if (diag >= 0) then
+                nzval_new(diag + fill) = s * 3.0_${K}$
+            else
+                rowind_new(colptr(i + 1) + fill) = i
+                nzval_new(colptr(i + 1) + fill) = s * 3.0_${K}$
+                fill = fill + 1
+            end if
+            colptr(i + 1) = colptr(i + 1) + fill
+        end do
+        Astore%nzval = nzval_new_ptr
+        Astore%rowind = rowind_new_ptr
+        call superlu_free(nzval_old_ptr)
+        call superlu_free(rowind_old_ptr)
+    else
+        do i = 0, n - 1
+            s = 1.0e-6_${K}$
+            diag = -1
+            do j = colptr(i), colptr(i + 1) - 1
+                if (rowind(j) == i) diag = j
+                s = s + abs(nzval(j))
+            end do
+            nzval(diag) = s * 3.0_${K}$
+        end do
+    end if
+    Astore%nnz = Astore%nnz + fill
+end function ${P}$dominate

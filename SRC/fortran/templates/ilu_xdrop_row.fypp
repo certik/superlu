@@ -1,0 +1,269 @@
+#:if CMPLX
+#:stop "ilu_xdrop_row.fypp: TODO complex"
+#:endif
+!> Translation of SRC/ilu_${P}$drop_row.c.
+!>
+!> ilu_${P}$drop_row: drop small rows from the previous supernode (L-part only).
+
+integer(c_int) function ilu_${P}$drop_row(options, first, last, drop_tol, &
+                                          quota, nnzLj, fill_tol, Glu, &
+                                          dwork, dwork2, lastc) &
+        bind(C, name="ilu_${P}$drop_row") result(r)
+    use iso_c_binding, only: c_int, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t, blasint
+    use superlu_types, only: superlu_options_t, GlobalLU_t, NODROP, &
+                             DROP_BASIC, DROP_SECONDARY, DROP_INTERP, &
+                             ONE_NORM, TWO_NORM, INF_NORM, &
+                             SILU, SMILU_1, SMILU_2, SMILU_3
+    use superlu_blas, only: ${P}$swap, ${P}$axpy, ${P}$copy, ${P}$asum, &
+                            ${P}$nrm2, i${P}$amax
+    use superlu_api, only: ${P}$qselect
+    implicit none
+
+    type(superlu_options_t) :: options
+    integer(c_int), value :: first, last
+    real(${K}$), value :: drop_tol
+    integer(c_int), value :: quota
+    integer(c_int) :: nnzLj
+    real(${K}$) :: fill_tol
+    type(GlobalLU_t) :: Glu
+    real(${K}$) :: dwork(0:*), dwork2(0:*)
+    integer(c_int), value :: lastc
+
+    integer(c_int) :: i, j, k, m1, nzlc, nzp, gn
+    integer(int_t) :: xlusup_first, xlsub_first, tmp1, tmp2
+    integer(blasint) :: m, n, i_1, inc_diag, len_b
+    ${T}$, pointer, contiguous :: lusup(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:), xlusup(:)
+    real(${K}$) :: d_max, d_min, alpha, tol, t, omega
+    integer(c_int) :: drop_rule, milu, nrm
+    ${T}$ :: zero, one, none_val
+
+    zero = 0.0_${K}$
+    one = 1.0_${K}$
+    none_val = -1.0_${K}$
+    i_1 = 1
+    r = 0
+    d_max = 0.0_${K}$
+    d_min = 1.0_${K}$
+    nzp = 0
+
+    gn = Glu%n
+    call c_f_pointer(Glu%lusup, lusup, [Glu%nzlumax])
+    lusup(0:Glu%nzlumax-1) => lusup
+    call c_f_pointer(Glu%lsub, lsub, [Glu%nzlmax])
+    lsub(0:Glu%nzlmax-1) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [gn + 1])
+    xlsub(0:gn) => xlsub
+    call c_f_pointer(Glu%xlusup, xlusup, [gn + 1])
+    xlusup(0:gn) => xlusup
+
+    drop_rule = options%ILU_DropRule
+    milu = options%ILU_MILU
+    nrm = options%ILU_Norm
+    alpha = real(Glu%n, ${K}$) ** (-1.0_${K}$ / options%ILU_MILU_Dim)
+
+    xlusup_first = xlusup(first)
+    xlsub_first = xlsub(first)
+    m = int(xlusup(first + 1) - xlusup_first, blasint)
+    n = int(last - first + 1, blasint)
+    m1 = int(m, c_int) - 1
+    inc_diag = m + 1
+    if (lastc /= 0) then
+        nzlc = int(xlusup(last + 2) - xlusup(last + 1), c_int)
+    else
+        nzlc = 0
+    end if
+
+    ! Quick return if nothing to do.
+    if (m == 0 .or. m == n .or. drop_rule == NODROP) then
+        nnzLj = nnzLj + int(m * n, c_int)
+        r = 0
+        return
+    end if
+
+    ! basic dropping: ILU(tau)
+    ! Note: C's temp = dwork - n, so temp[i] corresponds to dwork(i - n).
+    i = int(n, c_int)
+    do while (i <= m1)
+        ! the average abs value of ith row
+        select case (nrm)
+        case (ONE_NORM)
+            dwork(i - n) = ${P}$asum(n, lusup(xlusup_first + i:), m) / real(n, ${K}$)
+        case (TWO_NORM)
+            dwork(i - n) = ${P}$nrm2(n, lusup(xlusup_first + i:), m) / sqrt(real(n, ${K}$))
+        case default
+            ! INF_NORM
+            k = int(i${P}$amax(n, lusup(xlusup_first + i:), m), c_int) - 1
+            dwork(i - n) = abs(lusup(xlusup_first + i + int(m, int_t) * int(k, int_t)))
+        end select
+
+        ! drop small entries due to drop_tol
+        if (iand(drop_rule, DROP_BASIC) /= 0 .and. dwork(i - n) < drop_tol) then
+            r = r + 1
+            ! drop the current row and move the last undropped row here
+            if (r > 1) then  ! add to last row
+                select case (milu)
+                case (SMILU_1, SMILU_2)
+                    call ${P}$axpy(n, one, lusup(xlusup_first + i:), m, &
+                                   lusup(xlusup_first + m - 1:), m)
+                case (SMILU_3)
+                    do j = 0, int(n, c_int) - 1
+                        lusup(xlusup_first + (m - 1) + int(j, int_t) * int(m, int_t)) = &
+                            lusup(xlusup_first + (m - 1) + int(j, int_t) * int(m, int_t)) + &
+                            abs(lusup(xlusup_first + i + int(j, int_t) * int(m, int_t)))
+                    end do
+                case default
+                    ! SILU: do nothing
+                end select
+                call ${P}$copy(n, lusup(xlusup_first + m1:), m, &
+                               lusup(xlusup_first + i:), m)
+            else  ! move to last row
+                call ${P}$swap(n, lusup(xlusup_first + m1:), m, &
+                               lusup(xlusup_first + i:), m)
+                if (milu == SMILU_3) then
+                    do j = 0, int(n, c_int) - 1
+                        lusup(xlusup_first + m1 + int(j, int_t) * int(m, int_t)) = &
+                            abs(lusup(xlusup_first + m1 + int(j, int_t) * int(m, int_t)))
+                    end do
+                end if
+            end if
+            lsub(xlsub_first + i) = lsub(xlsub_first + m1)
+            m1 = m1 - 1
+            cycle
+        else
+            if (dwork(i - n) > d_max) d_max = dwork(i - n)
+            if (dwork(i - n) < d_min) d_min = dwork(i - n)
+        end if
+        i = i + 1
+    end do
+
+    ! Secondary dropping: drop more rows according to the quota.
+    quota = ceiling(real(quota, ${K}$) / real(n, ${K}$), c_int)
+    if (iand(drop_rule, DROP_SECONDARY) /= 0 .and. int(m, c_int) - r > quota) then
+        tol = d_max
+
+        ! Calculate the second dropping tolerance
+        if (quota > n) then
+            if (iand(drop_rule, DROP_INTERP) /= 0) then  ! by interpolation
+                d_max = 1.0_${K}$ / d_max
+                d_min = 1.0_${K}$ / d_min
+                tol = 1.0_${K}$ / (d_max + (d_min - d_max) * quota / (int(m, c_int) - int(n, c_int) - r))
+            else  ! by quick select
+                len_b = int(m1, blasint) - n + 1
+                call ${P}$copy(len_b, dwork, i_1, dwork2, i_1)
+                tol = ${P}$qselect(int(len_b, c_int), dwork2, quota - int(n, c_int))
+            end if
+        end if
+
+        i = int(n, c_int)
+        do while (i <= m1)
+            if (dwork(i - n) <= tol) then
+                r = r + 1
+                ! drop the current row and move the last undropped row here
+                if (r > 1) then  ! add to last row
+                    select case (milu)
+                    case (SMILU_1, SMILU_2)
+                        call ${P}$axpy(n, one, lusup(xlusup_first + i:), m, &
+                                       lusup(xlusup_first + m - 1:), m)
+                    case (SMILU_3)
+                        do j = 0, int(n, c_int) - 1
+                            lusup(xlusup_first + (m - 1) + int(j, int_t) * int(m, int_t)) = &
+                                lusup(xlusup_first + (m - 1) + int(j, int_t) * int(m, int_t)) + &
+                                abs(lusup(xlusup_first + i + int(j, int_t) * int(m, int_t)))
+                        end do
+                    case default
+                        ! SILU: do nothing
+                    end select
+                    call ${P}$copy(n, lusup(xlusup_first + m1:), m, &
+                                   lusup(xlusup_first + i:), m)
+                else  ! move to last row
+                    call ${P}$swap(n, lusup(xlusup_first + m1:), m, &
+                                   lusup(xlusup_first + i:), m)
+                    if (milu == SMILU_3) then
+                        do j = 0, int(n, c_int) - 1
+                            lusup(xlusup_first + m1 + int(j, int_t) * int(m, int_t)) = &
+                                abs(lusup(xlusup_first + m1 + int(j, int_t) * int(m, int_t)))
+                        end do
+                    end if
+                end if
+                lsub(xlsub_first + i) = lsub(xlsub_first + m1)
+                dwork(i - n) = dwork(m1 - n)
+                m1 = m1 - 1
+                cycle
+            end if
+            i = i + 1
+        end do
+    end if
+
+    do i = int(n, c_int), int(m, c_int) - 1
+        dwork(i - n) = 0.0_${K}$
+    end do
+
+    if (r == 0) then
+        nnzLj = nnzLj + int(m * n, c_int)
+        return
+    end if
+
+    ! add dropped entries to the diagonal
+    if (milu /= SILU) then
+        do j = 0, int(n, c_int) - 1
+            t = lusup(xlusup_first + (m - 1) + int(j, int_t) * int(m, int_t))
+            if (t == zero) cycle
+            if (t > zero) then
+                omega = min(2.0_${K}$ * (1.0_${K}$ - alpha) / t, 1.0_${K}$)
+            else
+                omega = max(2.0_${K}$ * (1.0_${K}$ - alpha) / t, -1.0_${K}$)
+            end if
+            t = t * omega
+
+            select case (milu)
+            case (SMILU_1)
+                if (t /= none_val) then
+                    lusup(xlusup_first + int(j, int_t) * int(inc_diag, int_t)) = &
+                        lusup(xlusup_first + int(j, int_t) * int(inc_diag, int_t)) * (one + t)
+                else
+                    lusup(xlusup_first + int(j, int_t) * int(inc_diag, int_t)) = &
+                        lusup(xlusup_first + int(j, int_t) * int(inc_diag, int_t)) * fill_tol
+                    nzp = nzp + 1
+                end if
+            case (SMILU_2)
+                lusup(xlusup_first + int(j, int_t) * int(inc_diag, int_t)) = &
+                    lusup(xlusup_first + int(j, int_t) * int(inc_diag, int_t)) * (1.0_${K}$ + abs(t))
+            case (SMILU_3)
+                lusup(xlusup_first + int(j, int_t) * int(inc_diag, int_t)) = &
+                    lusup(xlusup_first + int(j, int_t) * int(inc_diag, int_t)) * (one + t)
+            case default
+                ! SILU: do nothing
+            end select
+        end do
+        if (nzp > 0) fill_tol = real(-nzp, ${K}$)
+    end if
+
+    ! Remove dropped entries from the memory and fix the pointers.
+    m1 = int(m, c_int) - r
+    do j = 1, int(n, c_int) - 1
+        tmp1 = xlusup_first + int(j, int_t) * int(m1, int_t)
+        tmp2 = xlusup_first + int(j, int_t) * int(m, int_t)
+        do i = 0, m1 - 1
+            lusup(i + tmp1) = lusup(i + tmp2)
+        end do
+    end do
+    do i = 0, nzlc - 1
+        lusup(xlusup_first + i + int(n, int_t) * int(m1, int_t)) = &
+            lusup(xlusup_first + i + int(n, int_t) * int(m, int_t))
+    end do
+    do i = 0, nzlc - 1
+        lsub(xlsub(last + 1) - r + i) = lsub(xlsub(last + 1) + i)
+    end do
+    do i = first + 1, last + 1
+        xlusup(i) = xlusup(i) - int(r, int_t) * int(i - first, int_t)
+        xlsub(i) = xlsub(i) - r
+    end do
+    if (lastc /= 0) then
+        xlusup(last + 2) = xlusup(last + 2) - int(r, int_t) * int(n, int_t)
+        xlsub(last + 2) = xlsub(last + 2) - r
+    end if
+
+    nnzLj = nnzLj + (int(m, c_int) - r) * int(n, c_int)
+end function ilu_${P}$drop_row
