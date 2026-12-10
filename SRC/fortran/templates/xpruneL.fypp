@@ -1,0 +1,108 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$pruneL.c (precision template; phase 1 instantiates d).
+!>
+!> Prunes the L-structure of supernodes whose L-structure contains the
+!> current pivot row "pivrow".
+subroutine ${P}$pruneL(jcol, perm_r, pivrow, nseg, segrep, repfnz, xprune, Glu) &
+        bind(C, name="${P}$pruneL")
+    use iso_c_binding, only: c_int, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: GlobalLU_t, SLU_EMPTY
+    implicit none
+
+    integer(c_int), value :: jcol, pivrow, nseg
+    integer(c_int) :: perm_r(0:*), segrep(0:*), repfnz(0:*)
+    integer(int_t) :: xprune(0:*)
+    type(GlobalLU_t) :: Glu
+
+    ${T}$ :: utemp
+    integer(c_int) :: jsupno, irep, irep1
+    integer(int_t) :: i, kmin, kmax, krow, ktemp, minloc_idx, maxloc_idx
+    logical :: do_prune, movnum
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:), xlusup(:)
+    ${T}$, pointer :: lusup(:)
+
+    call c_f_pointer(Glu%xsup, xsup, [Glu%n + 1])
+    xsup(0:) => xsup
+    call c_f_pointer(Glu%supno, supno, [Glu%n + 1])
+    supno(0:) => supno
+    call c_f_pointer(Glu%lsub, lsub, [max(Glu%nzlmax, 1_int_t)])
+    lsub(0:) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [Glu%n + 1])
+    xlsub(0:) => xlsub
+    call c_f_pointer(Glu%lusup, lusup, [max(Glu%nzlumax, 1_int_t)])
+    lusup(0:) => lusup
+    call c_f_pointer(Glu%xlusup, xlusup, [Glu%n + 1])
+    xlusup(0:) => xlusup
+
+    ! For each supernode-rep irep in U[*,j]
+    jsupno = supno(jcol)
+    do i = 0, nseg - 1
+        irep = segrep(i)
+        irep1 = irep + 1
+        do_prune = .false.
+
+        ! Don't prune with a zero U-segment
+        if (repfnz(irep) == SLU_EMPTY) cycle
+
+        ! If a snode overlaps with the next panel, then the U-segment
+        ! is fragmented into two parts -- irep and irep1. We should let
+        ! pruning occur at the rep-column in irep1's snode.
+        if (supno(irep) == supno(irep1)) cycle
+
+        ! If it has not been pruned & it has a nonz in row L[pivrow,i]
+        if (supno(irep) /= jsupno) then
+            if (xprune(irep) >= xlsub(irep1)) then
+                kmin = xlsub(irep)
+                kmax = xlsub(irep1) - 1
+                do krow = kmin, kmax
+                    if (lsub(krow) == pivrow) then
+                        do_prune = .true.
+                        exit
+                    end if
+                end do
+            end if
+
+            if (do_prune) then
+                ! Do a quicksort-type partition.
+                ! movnum=.true. means that the num values have to be exchanged.
+                movnum = .false.
+                if (irep == xsup(supno(irep))) movnum = .true.
+
+                do while (kmin <= kmax)
+                    if (perm_r(lsub(kmax)) == SLU_EMPTY) then
+                        kmax = kmax - 1
+                    else if (perm_r(lsub(kmin)) /= SLU_EMPTY) then
+                        kmin = kmin + 1
+                    else
+                        ! kmin below pivrow (not yet pivoted), and kmax
+                        ! above pivrow: interchange the two subscripts
+                        ktemp = lsub(kmin)
+                        lsub(kmin) = lsub(kmax)
+                        lsub(kmax) = ktemp
+
+                        ! If the supernode has only one column, then we
+                        ! only keep one set of subscripts. For any subscript
+                        ! interchange performed, similar interchange must be
+                        ! done on the numerical values.
+                        if (movnum) then
+                            minloc_idx = xlusup(irep) + (kmin - xlsub(irep))
+                            maxloc_idx = xlusup(irep) + (kmax - xlsub(irep))
+                            utemp = lusup(minloc_idx)
+                            lusup(minloc_idx) = lusup(maxloc_idx)
+                            lusup(maxloc_idx) = utemp
+                        end if
+
+                        kmin = kmin + 1
+                        kmax = kmax - 1
+                    end if
+                end do
+
+                xprune(irep) = kmin ! Pruning
+            end if
+        end if
+    end do
+end subroutine ${P}$pruneL

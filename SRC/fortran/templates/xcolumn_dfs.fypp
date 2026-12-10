@@ -1,0 +1,207 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$column_dfs.c (precision template; phase 1 instantiates d).
+!>
+!> Performs a symbolic factorization on column jcol and decides the supernode
+!> boundary. Returns 0 on success, or > 0 (bytes allocated) when out of space.
+function ${P}$column_dfs(m, jcol, perm_r, nseg, lsub_col, segrep, repfnz, &
+                         xprune, marker, parent, xplore, Glu) &
+        bind(C, name="${P}$column_dfs") result(res)
+    use iso_c_binding, only: c_int, c_f_pointer
+    use superlu_kinds, only: int_t
+    use superlu_types, only: GlobalLU_t, SLU_EMPTY, MEM_LSUB => LSUB
+    use superlu_api, only: sp_ienv, ${P}$LUMemXpand
+    implicit none
+
+    integer(c_int), value :: m, jcol
+    integer(c_int) :: nseg
+    integer(c_int) :: perm_r(0:*), lsub_col(0:*), segrep(0:*), repfnz(0:*), &
+                      marker(0:*), parent(0:*)
+    integer(int_t) :: xprune(0:*), xplore(0:*)
+    type(GlobalLU_t) :: Glu
+    integer(c_int) :: res
+
+    integer(c_int) :: jcolp1, jcolm1, jsuper, nsuper
+    integer(c_int) :: krep, krow, kmark, kperm
+    integer(c_int) :: fsupc, myfnz
+    integer(c_int) :: chperm, chmark, chrep, kchild
+    integer(int_t) :: xdfs, maxdfs, nextl, k
+    integer(c_int) :: kpar, oldrep
+    integer(int_t) :: jptr, jm1ptr, ito, ifrom, istop
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:)
+    integer(int_t) :: nzlmax, mem_error
+    integer(c_int) :: maxsuper, m2
+
+    call c_f_pointer(Glu%xsup, xsup, [Glu%n + 1])
+    xsup(0:) => xsup
+    call c_f_pointer(Glu%supno, supno, [Glu%n + 1])
+    supno(0:) => supno
+    call c_f_pointer(Glu%lsub, lsub, [max(Glu%nzlmax, 1_int_t)])
+    lsub(0:) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [Glu%n + 1])
+    xlsub(0:) => xlsub
+    nzlmax = Glu%nzlmax
+
+    maxsuper = sp_ienv(3)
+    jcolp1 = jcol + 1
+    jcolm1 = jcol - 1
+    nsuper = supno(jcol)
+    jsuper = nsuper
+    nextl = xlsub(jcol)
+    m2 = 2 * m
+
+    ! For each nonzero in A[*,jcol] do dfs
+    k = 0
+    do while (lsub_col(k) /= SLU_EMPTY)
+        krow = lsub_col(k)
+        lsub_col(k) = SLU_EMPTY
+        k = k + 1
+        kmark = marker(m2 + krow)
+
+        ! krow was visited before, go to the next nonz
+        if (kmark == jcol) cycle
+
+        ! For each unmarked nbr krow of jcol
+        ! krow is in L: place it in structure of L[*,jcol]
+        marker(m2 + krow) = jcol
+        kperm = perm_r(krow)
+
+        if (kperm == SLU_EMPTY) then
+            lsub(nextl) = krow ! krow is indexed into A
+            nextl = nextl + 1
+            if (nextl >= nzlmax) then
+                mem_error = ${P}$LUMemXpand(jcol, nextl, MEM_LSUB, nzlmax, Glu)
+                if (mem_error /= 0) then
+                    res = int(mem_error, c_int)
+                    return
+                end if
+                call c_f_pointer(Glu%lsub, lsub, [max(nzlmax, 1_int_t)])
+                lsub(0:) => lsub
+            end if
+            if (kmark /= jcolm1) jsuper = SLU_EMPTY ! Row index subset testing
+        else
+            ! krow is in U: if its supernode-rep krep has been explored,
+            ! update repfnz[*]
+            krep = xsup(supno(kperm) + 1) - 1
+            myfnz = repfnz(krep)
+
+            if (myfnz /= SLU_EMPTY) then ! Visited before
+                if (myfnz > kperm) repfnz(krep) = kperm
+            else
+                ! Otherwise, perform dfs starting at krep
+                oldrep = SLU_EMPTY
+                parent(krep) = oldrep
+                repfnz(krep) = kperm
+                xdfs = xlsub(krep)
+                maxdfs = xprune(krep)
+
+                do
+                    ! For each unmarked kchild of krep
+                    do while (xdfs < maxdfs)
+                        kchild = int(lsub(xdfs), c_int)
+                        xdfs = xdfs + 1
+                        chmark = marker(m2 + kchild)
+
+                        if (chmark /= jcol) then ! Not reached yet
+                            marker(m2 + kchild) = jcol
+                            chperm = perm_r(kchild)
+
+                            ! Case kchild is in L: place it in L[*,k]
+                            if (chperm == SLU_EMPTY) then
+                                lsub(nextl) = kchild
+                                nextl = nextl + 1
+                                if (nextl >= nzlmax) then
+                                    mem_error = ${P}$LUMemXpand(jcol, nextl, MEM_LSUB, &
+                                                                nzlmax, Glu)
+                                    if (mem_error /= 0) then
+                                        res = int(mem_error, c_int)
+                                        return
+                                    end if
+                                    call c_f_pointer(Glu%lsub, lsub, &
+                                                     [max(nzlmax, 1_int_t)])
+                                    lsub(0:) => lsub
+                                end if
+                                if (chmark /= jcolm1) jsuper = SLU_EMPTY
+                            else
+                                ! Case kchild is in U:
+                                ! chrep = its supernode-rep. If its rep has
+                                ! been explored, update its repfnz[*]
+                                chrep = xsup(supno(chperm) + 1) - 1
+                                myfnz = repfnz(chrep)
+                                if (myfnz /= SLU_EMPTY) then ! Visited before
+                                    if (myfnz > chperm) repfnz(chrep) = chperm
+                                else
+                                    ! Continue dfs at super-rep of kchild
+                                    xplore(krep) = xdfs
+                                    oldrep = krep
+                                    krep = chrep ! Go deeper down G(L^t)
+                                    parent(krep) = oldrep
+                                    repfnz(krep) = chperm
+                                    xdfs = xlsub(krep)
+                                    maxdfs = xprune(krep)
+                                end if
+                            end if
+                        end if
+                    end do
+
+                    ! krow has no more unexplored nbrs;
+                    ! place supernode-rep krep in postorder DFS.
+                    ! backtrack dfs to its parent
+                    segrep(nseg) = krep
+                    nseg = nseg + 1
+                    kpar = parent(krep) ! Pop from stack, mimic recursion
+                    if (kpar == SLU_EMPTY) exit ! dfs done
+                    krep = kpar
+                    xdfs = xplore(krep)
+                    maxdfs = xprune(krep)
+                end do
+            end if
+        end if
+    end do
+
+    ! Check to see if j belongs in the same supernode as j-1
+    if (jcol == 0) then ! Do nothing for column 0
+        supno(0) = 0
+        nsuper = 0
+    else
+        fsupc = xsup(nsuper)
+        jptr = xlsub(jcol) ! Not compressed yet
+        jm1ptr = xlsub(jcolm1)
+
+        ! T2_SUPER
+        if (nextl - jptr /= jptr - jm1ptr - 1) jsuper = SLU_EMPTY
+
+        ! Make sure the number of columns in a supernode doesn't exceed threshold.
+        if (jcol - fsupc >= maxsuper) jsuper = SLU_EMPTY
+
+        ! If jcol starts a new supernode, reclaim storage space in lsub from
+        ! the previous supernode. Note we only store the subscript set of the
+        ! first and last columns of a supernode.
+        if (jsuper == SLU_EMPTY) then ! starts a new supernode
+            if (fsupc < jcolm1 - 1) then ! >= 3 columns in nsuper
+                ito = xlsub(fsupc + 1)
+                xlsub(jcolm1) = ito
+                istop = ito + jptr - jm1ptr
+                xprune(jcolm1) = istop ! Initialize xprune[jcol-1]
+                xlsub(jcol) = istop
+                do ifrom = jm1ptr, nextl - 1
+                    lsub(ito) = lsub(ifrom)
+                    ito = ito + 1
+                end do
+                nextl = ito ! = istop + length(jcol)
+            end if
+            nsuper = nsuper + 1
+            supno(jcol) = nsuper
+        end if
+    end if
+
+    ! Tidy up the pointers before exit
+    xsup(nsuper + 1) = jcolp1
+    supno(jcolp1) = nsuper
+    xprune(jcol) = nextl ! Initialize upper bound for pruning
+    xlsub(jcolp1) = nextl
+
+    res = 0
+end function ${P}$column_dfs

@@ -1,0 +1,94 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$snode_dfs.c (precision template; phase 1 instantiates d).
+!>
+!> Determine the union of the row structures of those columns within the
+!> relaxed supernode [jcol, kcol].
+!> Return value: 0 success; > 0 number of bytes allocated when out of memory.
+function ${P}$snode_dfs(jcol, kcol, asub, xa_begin, xa_end, xprune, marker, Glu) &
+        bind(C, name="${P}$snode_dfs") result(res)
+    use iso_c_binding, only: c_int, c_f_pointer
+    use superlu_kinds, only: int_t
+    use superlu_types, only: GlobalLU_t, MEM_LSUB => LSUB
+    use superlu_api, only: ${P}$LUMemXpand
+    implicit none
+
+    integer(c_int), value :: jcol, kcol
+    integer(int_t) :: asub(0:*), xa_begin(0:*), xa_end(0:*), xprune(0:*)
+    integer(c_int) :: marker(0:*)
+    type(GlobalLU_t) :: Glu
+    integer(int_t) :: res
+
+    integer(int_t) :: i, k, ifrom, ito, nextl, new_next, nzlmax, mem_error
+    integer(c_int) :: nsuper, krow, kmark
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:)
+
+    call c_f_pointer(Glu%xsup, xsup, [Glu%n + 1])
+    xsup(0:) => xsup
+    call c_f_pointer(Glu%supno, supno, [Glu%n + 1])
+    supno(0:) => supno
+    call c_f_pointer(Glu%lsub, lsub, [max(Glu%nzlmax, 1_int_t)])
+    lsub(0:) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [Glu%n + 1])
+    xlsub(0:) => xlsub
+    nzlmax = Glu%nzlmax
+
+    supno(jcol) = supno(jcol) + 1
+    nsuper = supno(jcol) ! Next available supernode number
+    nextl = xlsub(jcol)
+
+    do i = jcol, kcol
+        ! For each nonzero in A[*,i]
+        do k = xa_begin(i), xa_end(i) - 1
+            krow = int(asub(k), c_int)
+            kmark = marker(krow)
+            if (kmark /= kcol) then ! First time visit krow
+                marker(krow) = kcol
+                lsub(nextl) = krow
+                nextl = nextl + 1
+                if (nextl >= nzlmax) then
+                    mem_error = ${P}$LUMemXpand(jcol, nextl, MEM_LSUB, nzlmax, Glu)
+                    if (mem_error /= 0) then
+                        res = mem_error
+                        return
+                    end if
+                    call c_f_pointer(Glu%lsub, lsub, [max(nzlmax, 1_int_t)])
+                    lsub(0:) => lsub
+                end if
+            end if
+        end do
+        supno(i) = nsuper
+    end do
+
+    ! Supernode > 1, then make a copy of the subscripts for pruning
+    if (jcol < kcol) then
+        new_next = nextl + (nextl - xlsub(jcol))
+        do while (new_next > nzlmax)
+            mem_error = ${P}$LUMemXpand(jcol, nextl, MEM_LSUB, nzlmax, Glu)
+            if (mem_error /= 0) then
+                res = mem_error
+                return
+            end if
+            call c_f_pointer(Glu%lsub, lsub, [max(nzlmax, 1_int_t)])
+            lsub(0:) => lsub
+        end do
+        ito = nextl
+        do ifrom = xlsub(jcol), nextl - 1
+            lsub(ito) = lsub(ifrom)
+            ito = ito + 1
+        end do
+        do i = jcol + 1, kcol
+            xlsub(i) = nextl
+        end do
+        nextl = ito
+    end if
+
+    xsup(nsuper + 1) = kcol + 1
+    supno(kcol + 1) = nsuper
+    xprune(kcol) = nextl
+    xlsub(kcol + 1) = nextl
+
+    res = 0
+end function ${P}$snode_dfs

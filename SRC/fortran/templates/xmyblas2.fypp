@@ -1,0 +1,236 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$myblas2.c (precision template; phase 1 instantiates d).
+!>
+!> Level 2 BLAS operations: ${P}$lsolve, ${P}$usolve, and ${P}$matvec.
+!> Used when the build does not use a vendor BLAS (i.e. internal CBLAS fallback).
+
+!> Solves a dense UNIT lower triangular system M * x = rhs in place.
+!> M is stored column-major with leading dimension ldm.
+subroutine ${P}$lsolve(ldm, ncol, M, rhs) bind(C, name="${P}$lsolve")
+    use iso_c_binding, only: c_int
+    use superlu_kinds, only: ${K}$, int_t
+    implicit none
+    integer(c_int), value :: ldm, ncol
+    ${T}$ :: M(0:*), rhs(0:*)
+
+    integer(c_int) :: k, firstcol
+    integer(int_t) :: ldm_t, m0, mki0, mki1, mki2, mki3, mki4, mki5, mki6, mki7
+    ${T}$ :: x0, x1, x2, x3, x4, x5, x6, x7
+
+    ldm_t = int(ldm, int_t)
+    firstcol = 0
+    m0 = 0
+
+    do while (firstcol < ncol - 7) ! Do 8 columns
+        mki0 = m0 + 1
+        mki1 = mki0 + ldm_t + 1
+        mki2 = mki1 + ldm_t + 1
+        mki3 = mki2 + ldm_t + 1
+        mki4 = mki3 + ldm_t + 1
+        mki5 = mki4 + ldm_t + 1
+        mki6 = mki5 + ldm_t + 1
+        mki7 = mki6 + ldm_t + 1
+
+        x0 = rhs(firstcol)
+        x1 = rhs(firstcol + 1) - x0 * M(mki0)
+        mki0 = mki0 + 1
+        x2 = rhs(firstcol + 2) - x0 * M(mki0) - x1 * M(mki1)
+        mki0 = mki0 + 1; mki1 = mki1 + 1
+        x3 = rhs(firstcol + 3) - x0 * M(mki0) - x1 * M(mki1) - x2 * M(mki2)
+        mki0 = mki0 + 1; mki1 = mki1 + 1; mki2 = mki2 + 1
+        x4 = rhs(firstcol + 4) - x0 * M(mki0) - x1 * M(mki1) - x2 * M(mki2) &
+                               - x3 * M(mki3)
+        mki0 = mki0 + 1; mki1 = mki1 + 1; mki2 = mki2 + 1; mki3 = mki3 + 1
+        x5 = rhs(firstcol + 5) - x0 * M(mki0) - x1 * M(mki1) - x2 * M(mki2) &
+                               - x3 * M(mki3) - x4 * M(mki4)
+        mki0 = mki0 + 1; mki1 = mki1 + 1; mki2 = mki2 + 1; mki3 = mki3 + 1
+        mki4 = mki4 + 1
+        x6 = rhs(firstcol + 6) - x0 * M(mki0) - x1 * M(mki1) - x2 * M(mki2) &
+                               - x3 * M(mki3) - x4 * M(mki4) - x5 * M(mki5)
+        mki0 = mki0 + 1; mki1 = mki1 + 1; mki2 = mki2 + 1; mki3 = mki3 + 1
+        mki4 = mki4 + 1; mki5 = mki5 + 1
+        x7 = rhs(firstcol + 7) - x0 * M(mki0) - x1 * M(mki1) - x2 * M(mki2) &
+                               - x3 * M(mki3) - x4 * M(mki4) - x5 * M(mki5) &
+                               - x6 * M(mki6)
+        mki0 = mki0 + 1; mki1 = mki1 + 1; mki2 = mki2 + 1; mki3 = mki3 + 1
+        mki4 = mki4 + 1; mki5 = mki5 + 1; mki6 = mki6 + 1
+
+        rhs(firstcol + 1) = x1
+        rhs(firstcol + 2) = x2
+        rhs(firstcol + 3) = x3
+        rhs(firstcol + 4) = x4
+        rhs(firstcol + 5) = x5
+        rhs(firstcol + 6) = x6
+        rhs(firstcol + 7) = x7
+        firstcol = firstcol + 8
+
+        do k = firstcol, ncol - 1
+            rhs(k) = rhs(k) - x0 * M(mki0) - x1 * M(mki1) &
+                            - x2 * M(mki2) - x3 * M(mki3) &
+                            - x4 * M(mki4) - x5 * M(mki5) &
+                            - x6 * M(mki6) - x7 * M(mki7)
+            mki0 = mki0 + 1; mki1 = mki1 + 1; mki2 = mki2 + 1; mki3 = mki3 + 1
+            mki4 = mki4 + 1; mki5 = mki5 + 1; mki6 = mki6 + 1; mki7 = mki7 + 1
+        end do
+
+        m0 = m0 + 8 * ldm_t + 8
+    end do
+
+    do while (firstcol < ncol - 3) ! Do 4 columns
+        mki0 = m0 + 1
+        mki1 = mki0 + ldm_t + 1
+        mki2 = mki1 + ldm_t + 1
+        mki3 = mki2 + ldm_t + 1
+
+        x0 = rhs(firstcol)
+        x1 = rhs(firstcol + 1) - x0 * M(mki0)
+        mki0 = mki0 + 1
+        x2 = rhs(firstcol + 2) - x0 * M(mki0) - x1 * M(mki1)
+        mki0 = mki0 + 1; mki1 = mki1 + 1
+        x3 = rhs(firstcol + 3) - x0 * M(mki0) - x1 * M(mki1) - x2 * M(mki2)
+        mki0 = mki0 + 1; mki1 = mki1 + 1; mki2 = mki2 + 1
+
+        rhs(firstcol + 1) = x1
+        rhs(firstcol + 2) = x2
+        rhs(firstcol + 3) = x3
+        firstcol = firstcol + 4
+
+        do k = firstcol, ncol - 1
+            rhs(k) = rhs(k) - x0 * M(mki0) - x1 * M(mki1) &
+                            - x2 * M(mki2) - x3 * M(mki3)
+            mki0 = mki0 + 1; mki1 = mki1 + 1; mki2 = mki2 + 1; mki3 = mki3 + 1
+        end do
+
+        m0 = m0 + 4 * ldm_t + 4
+    end do
+
+    if (firstcol < ncol - 1) then ! Do 2 columns
+        mki0 = m0 + 1
+        mki1 = mki0 + ldm_t + 1
+
+        x0 = rhs(firstcol)
+        x1 = rhs(firstcol + 1) - x0 * M(mki0)
+        mki0 = mki0 + 1
+
+        rhs(firstcol + 1) = x1
+        firstcol = firstcol + 2
+
+        do k = firstcol, ncol - 1
+            rhs(k) = rhs(k) - x0 * M(mki0) - x1 * M(mki1)
+            mki0 = mki0 + 1; mki1 = mki1 + 1
+        end do
+    end if
+end subroutine ${P}$lsolve
+
+!> Solves a dense upper triangular system M * x = rhs in place.
+subroutine ${P}$usolve(ldm, ncol, M, rhs) bind(C, name="${P}$usolve")
+    use iso_c_binding, only: c_int
+    use superlu_kinds, only: ${K}$, int_t
+    implicit none
+    integer(c_int), value :: ldm, ncol
+    ${T}$ :: M(0:*), rhs(0:*)
+
+    ${T}$ :: xj
+    integer(c_int) :: jcol, j, irow
+    integer(int_t) :: ldm_t, col_off
+
+    ldm_t = int(ldm, int_t)
+    jcol = ncol - 1
+
+    do j = 0, ncol - 1
+        col_off = int(jcol, int_t) * ldm_t
+        xj = rhs(jcol) / M(jcol + col_off)
+        rhs(jcol) = xj
+
+        do irow = 0, jcol - 1
+            rhs(irow) = rhs(irow) - xj * M(irow + col_off)
+        end do
+
+        jcol = jcol - 1
+    end do
+end subroutine ${P}$usolve
+
+!> Performs a dense matrix-vector multiply: Mxvec = Mxvec + M * vec.
+subroutine ${P}$matvec(ldm, nrow, ncol, M, vec, Mxvec) bind(C, name="${P}$matvec")
+    use iso_c_binding, only: c_int
+    use superlu_kinds, only: ${K}$, int_t
+    implicit none
+    integer(c_int), value :: ldm, nrow, ncol
+    ${T}$ :: M(0:*), vec(0:*), Mxvec(0:*)
+
+    ${T}$ :: vi0, vi1, vi2, vi3, vi4, vi5, vi6, vi7
+    integer(int_t) :: ldm_t, m0, mki0, mki1, mki2, mki3, mki4, mki5, mki6, mki7
+    integer(c_int) :: firstcol, k
+
+    ldm_t = int(ldm, int_t)
+    firstcol = 0
+    m0 = 0
+
+    do while (firstcol < ncol - 7) ! Do 8 columns
+        mki0 = m0
+        mki1 = mki0 + ldm_t
+        mki2 = mki1 + ldm_t
+        mki3 = mki2 + ldm_t
+        mki4 = mki3 + ldm_t
+        mki5 = mki4 + ldm_t
+        mki6 = mki5 + ldm_t
+        mki7 = mki6 + ldm_t
+
+        vi0 = vec(firstcol)
+        vi1 = vec(firstcol + 1)
+        vi2 = vec(firstcol + 2)
+        vi3 = vec(firstcol + 3)
+        vi4 = vec(firstcol + 4)
+        vi5 = vec(firstcol + 5)
+        vi6 = vec(firstcol + 6)
+        vi7 = vec(firstcol + 7)
+        firstcol = firstcol + 8
+
+        do k = 0, nrow - 1
+            Mxvec(k) = Mxvec(k) + (vi0 * M(mki0) + vi1 * M(mki1) &
+                                 + vi2 * M(mki2) + vi3 * M(mki3) &
+                                 + vi4 * M(mki4) + vi5 * M(mki5) &
+                                 + vi6 * M(mki6) + vi7 * M(mki7))
+            mki0 = mki0 + 1; mki1 = mki1 + 1; mki2 = mki2 + 1; mki3 = mki3 + 1
+            mki4 = mki4 + 1; mki5 = mki5 + 1; mki6 = mki6 + 1; mki7 = mki7 + 1
+        end do
+
+        m0 = m0 + 8 * ldm_t
+    end do
+
+    do while (firstcol < ncol - 3) ! Do 4 columns
+        mki0 = m0
+        mki1 = mki0 + ldm_t
+        mki2 = mki1 + ldm_t
+        mki3 = mki2 + ldm_t
+
+        vi0 = vec(firstcol)
+        vi1 = vec(firstcol + 1)
+        vi2 = vec(firstcol + 2)
+        vi3 = vec(firstcol + 3)
+        firstcol = firstcol + 4
+
+        do k = 0, nrow - 1
+            Mxvec(k) = Mxvec(k) + (vi0 * M(mki0) + vi1 * M(mki1) &
+                                 + vi2 * M(mki2) + vi3 * M(mki3))
+            mki0 = mki0 + 1; mki1 = mki1 + 1; mki2 = mki2 + 1; mki3 = mki3 + 1
+        end do
+
+        m0 = m0 + 4 * ldm_t
+    end do
+
+    do while (firstcol < ncol) ! Do 1 column
+        mki0 = m0
+        vi0 = vec(firstcol)
+        firstcol = firstcol + 1
+
+        do k = 0, nrow - 1
+            Mxvec(k) = Mxvec(k) + vi0 * M(mki0)
+            mki0 = mki0 + 1
+        end do
+
+        m0 = m0 + ldm_t
+    end do
+end subroutine ${P}$matvec

@@ -1,0 +1,139 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$pivotL.c (precision template; phase 1 instantiates d).
+!>
+!> Performs numerical pivoting on the current column of L, and the CDIV
+!> operation.
+!> Return value: 0 success; i > 0 if U(i,i) is exactly zero.
+function ${P}$pivotL(jcol, u, usepr, perm_r, iperm_r, iperm_c, pivrow, &
+                     Glu, stat) bind(C, name="${P}$pivotL") result(res)
+    use iso_c_binding, only: c_int, c_float, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: GlobalLU_t, SuperLUStat_t, SLU_EMPTY, FACT, NPHASES
+    implicit none
+
+    integer(c_int), value :: jcol
+    real(${K}$), value :: u
+    integer(c_int) :: usepr, pivrow
+    integer(c_int) :: perm_r(0:*), iperm_r(0:*), iperm_c(0:*)
+    type(GlobalLU_t) :: Glu
+    type(SuperLUStat_t) :: stat
+    integer(c_int) :: res
+
+    integer(c_int) :: fsupc, nsupc, nsupr
+    integer(int_t) :: lptr, lu_sup_off, lu_col_off
+    integer(c_int) :: pivptr, old_pivptr, diag, diagind
+    real(${K}$) :: pivmax, rtemp, thresh
+    ${T}$ :: temp
+    integer(int_t) :: isub, icol, k, itemp
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:), xlusup(:)
+    ${T}$, pointer :: lusup(:)
+    real(c_float), pointer :: ops(:)
+
+    call c_f_pointer(Glu%xsup, xsup, [Glu%n + 1])
+    xsup(0:) => xsup
+    call c_f_pointer(Glu%supno, supno, [Glu%n + 1])
+    supno(0:) => supno
+    call c_f_pointer(Glu%lsub, lsub, [max(Glu%nzlmax, 1_int_t)])
+    lsub(0:) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [Glu%n + 1])
+    xlsub(0:) => xlsub
+    call c_f_pointer(Glu%lusup, lusup, [max(Glu%nzlumax, 1_int_t)])
+    lusup(0:) => lusup
+    call c_f_pointer(Glu%xlusup, xlusup, [Glu%n + 1])
+    xlusup(0:) => xlusup
+    call c_f_pointer(stat%ops, ops, [NPHASES])
+    ops(0:) => ops
+
+    fsupc = xsup(supno(jcol))
+    nsupc = jcol - fsupc ! excluding jcol; nsupc >= 0
+    lptr = xlsub(fsupc)
+    nsupr = int(xlsub(fsupc + 1) - lptr, c_int)
+    lu_sup_off = xlusup(fsupc) ! start of the current supernode
+    lu_col_off = xlusup(jcol)  ! start of jcol in the supernode
+
+    ! Determine the largest abs numerical value for partial pivoting;
+    ! Also search for user-specified pivot, and diagonal element.
+    if (usepr /= 0) pivrow = iperm_r(jcol)
+    diagind = iperm_c(jcol)
+    pivmax = 0.0_${K}$
+    pivptr = nsupc
+    diag = SLU_EMPTY
+    old_pivptr = nsupc
+    do isub = nsupc, nsupr - 1
+        rtemp = abs(lusup(lu_col_off + isub))
+        if (rtemp > pivmax) then
+            pivmax = rtemp
+            pivptr = int(isub, c_int)
+        end if
+        if (usepr /= 0) then
+            if (lsub(lptr + isub) == pivrow) old_pivptr = int(isub, c_int)
+        end if
+        if (lsub(lptr + isub) == diagind) diag = int(isub, c_int)
+    end do
+
+    ! Test for singularity
+    if (pivmax == 0.0_${K}$) then
+        ! There is no valid pivot. jcol represents the rank of U,
+        ! report the rank, let ${P}$gstrf handle the pivot.
+        if (pivptr < nsupr) then
+            pivrow = int(lsub(lptr + pivptr), c_int)
+        else
+            pivrow = diagind
+        end if
+        usepr = 0
+        res = jcol + 1
+        return
+    end if
+
+    thresh = u * pivmax
+
+    ! Choose appropriate pivotal element by our policy.
+    if (usepr /= 0) then
+        rtemp = abs(lusup(lu_col_off + old_pivptr))
+        if (rtemp /= 0.0_${K}$ .and. rtemp >= thresh) then
+            pivptr = old_pivptr
+        else
+            usepr = 0
+        end if
+    end if
+    if (usepr == 0) then
+        ! Use diagonal pivot?
+        if (diag >= 0) then ! diagonal exists
+            rtemp = abs(lusup(lu_col_off + diag))
+            if (rtemp /= 0.0_${K}$ .and. rtemp >= thresh) pivptr = diag
+        end if
+        pivrow = int(lsub(lptr + pivptr), c_int)
+    end if
+
+    ! Record pivot row
+    perm_r(pivrow) = jcol
+
+    ! Interchange row subscripts
+    if (pivptr /= nsupc) then
+        itemp = lsub(lptr + pivptr)
+        lsub(lptr + pivptr) = lsub(lptr + nsupc)
+        lsub(lptr + nsupc) = itemp
+
+        ! Interchange numerical values as well, for the whole snode, such
+        ! that L is indexed the same way as A.
+        do icol = 0, nsupc
+            itemp = pivptr + icol * nsupr
+            temp = lusup(lu_sup_off + itemp)
+            lusup(lu_sup_off + itemp) = lusup(lu_sup_off + nsupc + icol * nsupr)
+            lusup(lu_sup_off + nsupc + icol * nsupr) = temp
+        end do
+    end if
+
+    ! cdiv operation
+    ops(FACT) = ops(FACT) + real(nsupr - nsupc, c_float)
+
+    temp = 1.0_${K}$ / lusup(lu_col_off + nsupc)
+    do k = nsupc + 1, nsupr - 1
+        lusup(lu_col_off + k) = lusup(lu_col_off + k) * temp
+    end do
+
+    res = 0
+end function ${P}$pivotL

@@ -1,0 +1,95 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$copy_to_ucol.c (precision template; phase 1 instantiates d).
+!>
+!> Gather from SPA dense[*] to global ucol[*].
+function ${P}$copy_to_ucol(jcol, nseg, segrep, repfnz, perm_r, dense, Glu) &
+        bind(C, name="${P}$copy_to_ucol") result(res)
+    use iso_c_binding, only: c_int, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t
+    use superlu_types, only: GlobalLU_t, SLU_EMPTY, MEM_UCOL => UCOL, MEM_USUB => USUB
+    use superlu_api, only: ${P}$LUMemXpand
+    implicit none
+
+    integer(c_int), value :: jcol, nseg
+    integer(c_int) :: segrep(0:*), repfnz(0:*), perm_r(0:*)
+    ${T}$ :: dense(0:*)
+    type(GlobalLU_t) :: Glu
+    integer(c_int) :: res
+
+    integer(c_int) :: ksub, krep, ksupno
+    integer(c_int) :: i, k, kfnz, segsze
+    integer(c_int) :: fsupc, irow, jsupno
+    integer(int_t) :: isub, nextu, new_next, mem_error, nzumax
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:), usub(:), xusub(:)
+    ${T}$, pointer :: ucol(:)
+    ${T}$, parameter :: zero = 0.0_${K}$
+
+    call c_f_pointer(Glu%xsup, xsup, [Glu%n + 1])
+    xsup(0:) => xsup
+    call c_f_pointer(Glu%supno, supno, [Glu%n + 1])
+    supno(0:) => supno
+    call c_f_pointer(Glu%lsub, lsub, [max(Glu%nzlmax, 1_int_t)])
+    lsub(0:) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [Glu%n + 1])
+    xlsub(0:) => xlsub
+    call c_f_pointer(Glu%ucol, ucol, [max(Glu%nzumax, 1_int_t)])
+    ucol(0:) => ucol
+    call c_f_pointer(Glu%usub, usub, [max(Glu%nzumax, 1_int_t)])
+    usub(0:) => usub
+    call c_f_pointer(Glu%xusub, xusub, [Glu%n + 1])
+    xusub(0:) => xusub
+    nzumax = Glu%nzumax
+
+    jsupno = supno(jcol)
+    nextu = xusub(jcol)
+    k = nseg - 1
+    do ksub = 0, nseg - 1
+        krep = segrep(k)
+        k = k - 1
+        ksupno = supno(krep)
+
+        if (ksupno /= jsupno) then ! Should go into ucol[]
+            kfnz = repfnz(krep)
+            if (kfnz /= SLU_EMPTY) then ! Nonzero U-segment
+                fsupc = xsup(ksupno)
+                isub = xlsub(fsupc) + kfnz - fsupc
+                segsze = krep - kfnz + 1
+
+                new_next = nextu + segsze
+                do while (new_next > nzumax)
+                    mem_error = ${P}$LUMemXpand(jcol, nextu, MEM_UCOL, nzumax, Glu)
+                    if (mem_error /= 0) then
+                        res = int(mem_error, c_int)
+                        return
+                    end if
+                    call c_f_pointer(Glu%ucol, ucol, [max(nzumax, 1_int_t)])
+                    ucol(0:) => ucol
+                    mem_error = ${P}$LUMemXpand(jcol, nextu, MEM_USUB, nzumax, Glu)
+                    if (mem_error /= 0) then
+                        res = int(mem_error, c_int)
+                        return
+                    end if
+                    call c_f_pointer(Glu%usub, usub, [max(nzumax, 1_int_t)])
+                    usub(0:) => usub
+                    call c_f_pointer(Glu%lsub, lsub, [max(Glu%nzlmax, 1_int_t)])
+                    lsub(0:) => lsub
+                end do
+
+                do i = 0, segsze - 1
+                    irow = int(lsub(isub), c_int)
+                    usub(nextu) = perm_r(irow)
+                    ucol(nextu) = dense(irow)
+                    dense(irow) = zero
+                    nextu = nextu + 1
+                    isub = isub + 1
+                end do
+            end if
+        end if
+    end do
+
+    xusub(jcol + 1) = nextu ! Close U[*,jcol]
+    res = 0
+end function ${P}$copy_to_ucol

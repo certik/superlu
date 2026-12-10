@@ -1,0 +1,373 @@
+#:if CMPLX
+#:stop "TODO complex"
+#:endif
+!> Translation of SRC/${P}$panel_bmod.c (precision template; phase 1 instantiates d).
+!>
+!> Performs numeric block updates (sup-panel) in topological order.
+!> Features col-col, 2cols-col, 3cols-col, and sup-col (1-D and 2-D) updates.
+subroutine ${P}$panel_bmod(m, w, jcol, nseg, dense, tempv, segrep, repfnz, &
+                           Glu, stat) bind(C, name="${P}$panel_bmod")
+    use iso_c_binding, only: c_int, c_float, c_f_pointer
+    use superlu_config, only: SUPERLU_USE_VENDOR_BLAS
+    use superlu_kinds, only: ${K}$, int_t, blasint
+    use superlu_types, only: GlobalLU_t, SuperLUStat_t, SLU_EMPTY, TRSV, GEMV, &
+                             NPHASES
+    use superlu_blas, only: ${P}$trsv, ${P}$gemv
+    use superlu_api, only: sp_ienv, superlu_abort_and_exit, ${P}$lsolve, ${P}$matvec
+    use superlu_libc, only: c_string, NL
+    implicit none
+
+    integer(c_int), value :: m, w, jcol, nseg
+    ${T}$ :: dense(0:*), tempv(0:*)
+    integer(c_int) :: segrep(0:*), repfnz(0:*)
+    type(GlobalLU_t) :: Glu
+    type(SuperLUStat_t) :: stat
+
+    integer(blasint) :: incx, incy, nsupr, nrow, segsze, block_nrow
+    ${T}$ :: alpha, beta, ukj, ukj1, ukj2
+    integer(c_int) :: k, ksub, fsupc, nsupc, krep
+    integer(int_t) :: luptr, luptr1, luptr2, lptr, krep_ind
+    integer(c_int) :: kfnz, irow, no_zeros, jj
+    integer(int_t) :: isub, isub1, i, col_off, tri_off, matvec_off
+    integer(c_int) :: ldaTmp, r_ind, r_hi, maxsuper, rowblk, colblk
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: lsub(:), xlsub(:), xlusup(:)
+    ${T}$, pointer, contiguous :: lusup(:)
+    real(c_float), pointer :: ops(:)
+    ${T}$, parameter :: zero = 0.0_${K}$, one = 1.0_${K}$
+
+    incx = 1_blasint
+    incy = 1_blasint
+
+    call c_f_pointer(Glu%xsup, xsup, [Glu%n + 1])
+    xsup(0:) => xsup
+    call c_f_pointer(Glu%supno, supno, [Glu%n + 1])
+    supno(0:) => supno
+    call c_f_pointer(Glu%lsub, lsub, [max(Glu%nzlmax, 1_int_t)])
+    lsub(0:) => lsub
+    call c_f_pointer(Glu%xlsub, xlsub, [Glu%n + 1])
+    xlsub(0:) => xlsub
+    call c_f_pointer(Glu%lusup, lusup, [max(Glu%nzlumax, 1_int_t)])
+    lusup(0:) => lusup
+    call c_f_pointer(Glu%xlusup, xlusup, [Glu%n + 1])
+    xlusup(0:) => xlusup
+    call c_f_pointer(stat%ops, ops, [NPHASES])
+    ops(0:) => ops
+
+    maxsuper = max(sp_ienv(3), sp_ienv(7))
+    rowblk = sp_ienv(4)
+    colblk = sp_ienv(5)
+    ldaTmp = maxsuper + rowblk
+
+    ! For each nonz supernode segment of U[*,j] in topological order
+    k = nseg - 1
+    do ksub = 0, nseg - 1
+        krep = segrep(k)
+        k = k - 1
+        fsupc = xsup(supno(krep))
+        nsupc = krep - fsupc + 1
+        nsupr = int(xlsub(fsupc + 1) - xlsub(fsupc), blasint)
+        nrow = nsupr - int(nsupc, blasint)
+        lptr = xlsub(fsupc)
+        krep_ind = lptr + nsupc - 1
+
+        if (nsupc >= colblk .and. nrow > rowblk) then ! 2-D block update
+            ! Sequence through each column in panel -- triangular solves
+            col_off = 0
+            tri_off = 0
+            do jj = jcol, jcol + w - 1
+                kfnz = repfnz(col_off + krep)
+                if (kfnz == SLU_EMPTY) then
+                    col_off = col_off + m
+                    tri_off = tri_off + ldaTmp
+                    cycle
+                end if
+
+                segsze = int(krep - kfnz + 1, blasint)
+                luptr = xlusup(fsupc)
+
+                ops(TRSV) = ops(TRSV) + real(segsze * (segsze - 1), c_float)
+                ops(GEMV) = ops(GEMV) + real(2 * nrow * segsze, c_float)
+
+                ! Case 1: Update U-segment of size 1 -- col-col update
+                if (segsze == 1) then
+                    ukj = dense(col_off + lsub(krep_ind))
+                    luptr = luptr + int(nsupr, int_t) * (nsupc - 1) + nsupc
+
+                    do i = lptr + nsupc, xlsub(fsupc + 1) - 1
+                        irow = int(lsub(i), c_int)
+                        dense(col_off + irow) = dense(col_off + irow) - ukj * lusup(luptr)
+                        luptr = luptr + 1
+                    end do
+
+                else if (segsze <= 3) then
+                    ukj = dense(col_off + lsub(krep_ind))
+                    ukj1 = dense(col_off + lsub(krep_ind - 1))
+                    luptr = luptr + int(nsupr, int_t) * (nsupc - 1) + nsupc - 1
+                    luptr1 = luptr - nsupr
+
+                    if (segsze == 2) then
+                        ukj = ukj - ukj1 * lusup(luptr1)
+                        dense(col_off + lsub(krep_ind)) = ukj
+                        do i = lptr + nsupc, xlsub(fsupc + 1) - 1
+                            irow = int(lsub(i), c_int)
+                            luptr = luptr + 1
+                            luptr1 = luptr1 + 1
+                            dense(col_off + irow) = dense(col_off + irow) &
+                                - (ukj * lusup(luptr) + ukj1 * lusup(luptr1))
+                        end do
+                    else
+                        ukj2 = dense(col_off + lsub(krep_ind - 2))
+                        luptr2 = luptr1 - nsupr
+                        ukj1 = ukj1 - ukj2 * lusup(luptr2 - 1)
+                        ukj = ukj - ukj1 * lusup(luptr1) - ukj2 * lusup(luptr2)
+                        dense(col_off + lsub(krep_ind)) = ukj
+                        dense(col_off + lsub(krep_ind - 1)) = ukj1
+                        do i = lptr + nsupc, xlsub(fsupc + 1) - 1
+                            irow = int(lsub(i), c_int)
+                            luptr = luptr + 1
+                            luptr1 = luptr1 + 1
+                            luptr2 = luptr2 + 1
+                            dense(col_off + irow) = dense(col_off + irow) &
+                                - (ukj * lusup(luptr) + ukj1 * lusup(luptr1) &
+                                   + ukj2 * lusup(luptr2))
+                        end do
+                    end if
+
+                else ! segsze >= 4
+                    ! Copy U[*,j] segment from dense[*] to TriTmp[*], which
+                    ! holds the result of triangular solves.
+                    no_zeros = kfnz - fsupc
+                    isub = lptr + no_zeros
+                    do i = 0, segsze - 1
+                        irow = int(lsub(isub), c_int)
+                        tempv(tri_off + i) = dense(col_off + irow) ! Gather
+                        isub = isub + 1
+                    end do
+
+                    ! start effective triangle
+                    luptr = luptr + int(nsupr, int_t) * no_zeros + no_zeros
+
+                    if (SUPERLU_USE_VENDOR_BLAS) then
+                        if (nsupr < segsze) then
+                            call superlu_abort_and_exit(c_string("failed to factorize matrix" // NL))
+                        end if
+                        call ${P}$trsv("L", "N", "U", segsze, lusup(luptr:), &
+                                       nsupr, tempv(tri_off), incx)
+                    else
+                        call ${P}$lsolve(int(nsupr, c_int), int(segsze, c_int), &
+                                         lusup(luptr:), tempv(tri_off))
+                    end if
+                end if
+
+                col_off = col_off + m
+                tri_off = tri_off + ldaTmp
+            end do
+
+            ! Block row updates; push all the way into dense[*] block
+            do r_ind = 0, int(nrow, c_int) - 1, rowblk
+                r_hi = min(int(nrow, c_int), r_ind + rowblk)
+                block_nrow = int(min(rowblk, r_hi - r_ind), blasint)
+                luptr = xlusup(fsupc) + nsupc + r_ind
+                isub1 = lptr + nsupc + r_ind
+
+                col_off = 0
+                tri_off = 0
+
+                ! Sequence through each column in panel -- matrix-vector
+                do jj = jcol, jcol + w - 1
+                    kfnz = repfnz(col_off + krep)
+                    if (kfnz == SLU_EMPTY) then
+                        col_off = col_off + m
+                        tri_off = tri_off + ldaTmp
+                        cycle
+                    end if
+
+                    segsze = int(krep - kfnz + 1, blasint)
+                    if (segsze <= 3) then
+                        col_off = col_off + m
+                        tri_off = tri_off + ldaTmp
+                        cycle
+                    end if
+
+                    ! Perform a block update, and scatter the result of
+                    ! matrix-vector to dense[].
+                    no_zeros = kfnz - fsupc
+                    luptr1 = luptr + int(nsupr, int_t) * no_zeros
+                    matvec_off = tri_off + maxsuper
+
+                    if (SUPERLU_USE_VENDOR_BLAS) then
+                        alpha = one
+                        beta = zero
+                        call ${P}$gemv("N", block_nrow, segsze, alpha, &
+                                       lusup(luptr1:), nsupr, tempv(tri_off), &
+                                       incx, beta, tempv(matvec_off), incy)
+                    else
+                        call ${P}$matvec(int(nsupr, c_int), int(block_nrow, c_int), &
+                                         int(segsze, c_int), lusup(luptr1:), &
+                                         tempv(tri_off), tempv(matvec_off))
+                    end if
+
+                    ! Scatter MatvecTmp[*] into SPA dense[*] temporarily
+                    isub = isub1
+                    do i = 0, block_nrow - 1
+                        irow = int(lsub(isub), c_int)
+                        dense(col_off + irow) = dense(col_off + irow) - tempv(matvec_off + i)
+                        tempv(matvec_off + i) = zero
+                        isub = isub + 1
+                    end do
+
+                    col_off = col_off + m
+                    tri_off = tri_off + ldaTmp
+                end do
+            end do
+
+            ! Scatter the triangular solves into SPA dense[*]
+            col_off = 0
+            tri_off = 0
+            do jj = jcol, jcol + w - 1
+                kfnz = repfnz(col_off + krep)
+                if (kfnz == SLU_EMPTY) then
+                    col_off = col_off + m
+                    tri_off = tri_off + ldaTmp
+                    cycle
+                end if
+
+                segsze = int(krep - kfnz + 1, blasint)
+                if (segsze <= 3) then
+                    col_off = col_off + m
+                    tri_off = tri_off + ldaTmp
+                    cycle
+                end if
+
+                no_zeros = kfnz - fsupc
+                isub = lptr + no_zeros
+                do i = 0, segsze - 1
+                    irow = int(lsub(isub), c_int)
+                    dense(col_off + irow) = tempv(tri_off + i)
+                    tempv(tri_off + i) = zero
+                    isub = isub + 1
+                end do
+
+                col_off = col_off + m
+                tri_off = tri_off + ldaTmp
+            end do
+
+        else ! 1-D block modification
+            ! Sequence through each column in the panel
+            col_off = 0
+            do jj = jcol, jcol + w - 1
+                kfnz = repfnz(col_off + krep)
+                if (kfnz == SLU_EMPTY) then
+                    col_off = col_off + m
+                    cycle
+                end if
+
+                segsze = int(krep - kfnz + 1, blasint)
+                luptr = xlusup(fsupc)
+
+                ops(TRSV) = ops(TRSV) + real(segsze * (segsze - 1), c_float)
+                ops(GEMV) = ops(GEMV) + real(2 * nrow * segsze, c_float)
+
+                ! Case 1: Update U-segment of size 1 -- col-col update
+                if (segsze == 1) then
+                    ukj = dense(col_off + lsub(krep_ind))
+                    luptr = luptr + int(nsupr, int_t) * (nsupc - 1) + nsupc
+
+                    do i = lptr + nsupc, xlsub(fsupc + 1) - 1
+                        irow = int(lsub(i), c_int)
+                        dense(col_off + irow) = dense(col_off + irow) - ukj * lusup(luptr)
+                        luptr = luptr + 1
+                    end do
+
+                else if (segsze <= 3) then
+                    ukj = dense(col_off + lsub(krep_ind))
+                    luptr = luptr + int(nsupr, int_t) * (nsupc - 1) + nsupc - 1
+                    ukj1 = dense(col_off + lsub(krep_ind - 1))
+                    luptr1 = luptr - nsupr
+
+                    if (segsze == 2) then
+                        ukj = ukj - ukj1 * lusup(luptr1)
+                        dense(col_off + lsub(krep_ind)) = ukj
+                        do i = lptr + nsupc, xlsub(fsupc + 1) - 1
+                            irow = int(lsub(i), c_int)
+                            luptr = luptr + 1
+                            luptr1 = luptr1 + 1
+                            dense(col_off + irow) = dense(col_off + irow) &
+                                - (ukj * lusup(luptr) + ukj1 * lusup(luptr1))
+                        end do
+                    else
+                        ukj2 = dense(col_off + lsub(krep_ind - 2))
+                        luptr2 = luptr1 - nsupr
+                        ukj1 = ukj1 - ukj2 * lusup(luptr2 - 1)
+                        ukj = ukj - ukj1 * lusup(luptr1) - ukj2 * lusup(luptr2)
+                        dense(col_off + lsub(krep_ind)) = ukj
+                        dense(col_off + lsub(krep_ind - 1)) = ukj1
+                        do i = lptr + nsupc, xlsub(fsupc + 1) - 1
+                            irow = int(lsub(i), c_int)
+                            luptr = luptr + 1
+                            luptr1 = luptr1 + 1
+                            luptr2 = luptr2 + 1
+                            dense(col_off + irow) = dense(col_off + irow) &
+                                - (ukj * lusup(luptr) + ukj1 * lusup(luptr1) &
+                                   + ukj2 * lusup(luptr2))
+                        end do
+                    end if
+
+                else ! segsze >= 4
+                    no_zeros = kfnz - fsupc
+
+                    ! Copy U[*,j] segment from dense[*] to tempv[*]
+                    isub = lptr + no_zeros
+                    do i = 0, segsze - 1
+                        irow = int(lsub(isub), c_int)
+                        tempv(i) = dense(col_off + irow) ! Gather
+                        isub = isub + 1
+                    end do
+
+                    ! start effective triangle
+                    luptr = luptr + int(nsupr, int_t) * no_zeros + no_zeros
+
+                    if (SUPERLU_USE_VENDOR_BLAS) then
+                        if (nsupr < segsze) then
+                            call superlu_abort_and_exit(c_string("failed to factorize matrix" // NL))
+                        end if
+                        call ${P}$trsv("L", "N", "U", segsze, lusup(luptr:), &
+                                       nsupr, tempv(0), incx)
+                        luptr = luptr + segsze ! Dense matrix-vector
+                        alpha = one
+                        beta = zero
+                        call ${P}$gemv("N", nrow, segsze, alpha, lusup(luptr:), &
+                                       nsupr, tempv(0), incx, beta, tempv(segsze), incy)
+                    else
+                        call ${P}$lsolve(int(nsupr, c_int), int(segsze, c_int), &
+                                         lusup(luptr:), tempv(0))
+                        luptr = luptr + segsze ! Dense matrix-vector
+                        call ${P}$matvec(int(nsupr, c_int), int(nrow, c_int), &
+                                         int(segsze, c_int), lusup(luptr:), &
+                                         tempv(0), tempv(segsze))
+                    end if
+
+                    ! Scatter tempv[*] into SPA dense[*] temporarily
+                    isub = lptr + no_zeros
+                    do i = 0, segsze - 1
+                        irow = int(lsub(isub), c_int)
+                        dense(col_off + irow) = tempv(i)
+                        tempv(i) = zero
+                        isub = isub + 1
+                    end do
+
+                    ! Scatter the update from tempv1[*] into SPA dense[*]
+                    do i = 0, nrow - 1
+                        irow = int(lsub(isub), c_int)
+                        dense(col_off + irow) = dense(col_off + irow) - tempv(segsze + i)
+                        tempv(segsze + i) = zero
+                        isub = isub + 1
+                    end do
+                end if
+
+                col_off = col_off + m
+            end do
+        end if
+    end do
+end subroutine ${P}$panel_bmod
