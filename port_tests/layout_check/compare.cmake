@@ -1,0 +1,15 @@
+# Run C_EXE and F_EXE and fail unless their outputs are identical
+# (used for the layout check and the printf-format check).
+execute_process(COMMAND ${C_EXE} OUTPUT_VARIABLE c_out RESULT_VARIABLE c_rc)
+execute_process(COMMAND ${F_EXE} OUTPUT_VARIABLE f_out RESULT_VARIABLE f_rc)
+if(NOT c_rc EQUAL 0 OR NOT f_rc EQUAL 0)
+  message(FATAL_ERROR "layout_c/layout_f failed: ${c_rc} ${f_rc}")
+endif()
+if(NOT c_out STREQUAL f_out)
+  message("C:\n${c_out}")
+  message("Fortran:\n${f_out}")
+  message(FATAL_ERROR "outputs of ${C_EXE} and ${F_EXE} differ")
+endif()
+string(REGEX MATCHALL "\n" _lines "${c_out}")
+list(LENGTH _lines _n)
+message("check OK: ${_n} lines identical")

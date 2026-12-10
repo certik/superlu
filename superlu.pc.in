@@ -8,5 +8,5 @@ Version: @PROJECT_VERSION@
 URL: https://portal.nersc.gov/project/sparse/superlu/
 
 Libs: -L${libdir} -lsuperlu
-Libs.private: @BLAS_LIB@ -lm
+Libs.private: @BLAS_LIB@ -lm@SUPERLU_PC_FORTRAN_LIBS@
 Cflags: -I${includedir}

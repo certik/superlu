@@ -45,16 +45,42 @@ As a result:
 
 ```
 SRC/fortran/
-  superlu_config.f90.in   -> configured by CMake: int_t kind (XSDK_INDEX_SIZE) etc.
-  superlu_kinds.f90       -> dp, sp, int_t, blasint kinds
-  superlu_types.f90       -> bind(C) derived types + enum constants (module superlu_types)
-  superlu_api.f90         -> module superlu_api: bind(C) INTERFACES for every public
-                             shared + double-precision function (C-implemented or not)
-  superlu_libc.f90        -> interfaces to libc pieces we need (malloc, free, fgets, ...)
-  <name>.f90              -> translation of shared SRC/<name>.c (one file per C file)
-  templates/x<name>.fypp  -> precision templates; generate d<name>.f90 (phase 1: d only)
-port_tests/               -> comparison harness, extra coverage drivers, golden outputs
+  SelectFortranSources.cmake -> automatic per-file C-to-Fortran replacement
+  superlu_config.f90.in      -> configured by CMake: index/blasint bits, HAVE_METIS, USE_VENDOR_BLAS
+  superlu_kinds.f90          -> dp, sp, int_t, blasint kinds
+  superlu_types.f90          -> bind(C) derived types + enum/macro constants (module superlu_types)
+  superlu_api.f90.in         -> configured into module superlu_api: bind(C) interfaces for all
+                                public shared + double-precision functions
+  superlu_blas.f90           -> bind(C) interfaces to Fortran-77 BLAS symbols (dgemm_, dtrsv_, ...)
+  superlu_libc.f90           -> libc_* interfaces, slu_print/slu_eprint, NL, C-string helpers
+  superlu_fmt.f90            -> printf-compatible formatting: fmt_d, fmt_e, fmt_f, fmt_g, fmt_s
+  <name>.f90                 -> translation of shared SRC/<name>.c (one file per C file)
+  templates/x<name>.fypp     -> precision templates; generate d<name>.f90 (phase 1: d only)
+  templates/ilu_x<name>.fypp -> ILU precision templates; generate ilu_d<name>.f90
+port_tests/                  -> comparison harness (compare.sh), layout_check, fmt_check, coverage drivers
 ```
+
+### How to add a translated file
+
+You never need to edit `CMakeLists.txt` or `SRC/CMakeLists.txt`. Just add:
+* `SRC/fortran/<name>.f90` for any precision-independent file `SRC/<name>.c`, OR
+* `SRC/fortran/templates/x<rest>.fypp` for `SRC/d<rest>.c`, OR
+* `SRC/fortran/templates/ilu_x<rest>.fypp` for `SRC/ilu_d<rest>.c`.
+
+`SelectFortranSources.cmake` picks it up automatically on the next configure.
+Template variables defined by fypp: `P` (`'d'`), `T` (`'real(dp)'`), `K` (`'dp'`), `CMPLX` (`False`).
+
+### Printing and BLAS idioms
+
+* **Printing:** use `call slu_print("..." // NL)` (from `superlu_libc`) and `fmt_d`/`fmt_e`/`fmt_f`/`fmt_g`/`fmt_s` (from `superlu_fmt`) so stdout interleaving and formatting match C `printf` identically. Use `slu_eprint` for stderr.
+* **BLAS:** `use superlu_blas, only: dgemm, dtrsv, ...` and pass `integer(blasint)` arguments and array elements (`lusup(luptr)`) for C's `&lusup[luptr]`.
+* **0-based pointers:**
+  ```fortran
+  real(dp), pointer :: a(:)
+  call c_f_pointer(cptr, a, [n])
+  a(0:n-1) => a
+  ```
+* **Verification:** run `pixi run compare` (or `pixi run bash port_tests/compare.sh`). It builds `build-ref` (C), `build-f` (Fortran), and both internal-CBLAS variants, runs `ctest` (26 tests including `layout_check` and `fmt_check`), and diffs 106 test/example/coverage cases.
 
 ## Rules for translators
 
@@ -95,7 +121,15 @@ port_tests/               -> comparison harness, extra coverage drivers, golden 
    (`real(dp), pointer :: a(:)` via
    `c_f_pointer(..., a, [n])` and then `a(0:) => a`, or `x(0:*)`) so the code
    reads like the C code. Do not shift index values.
-7. **BLAS:** call BLAS directly from Fortran (`call dgemm(...)`,
+7. **BLAS — must match the C version exactly** (needed so that C vs Fortran
+   performance benchmarks are fair): every BLAS call the C code makes
+   (same routine, same arguments, same transpose/uplo/diag flags, same
+   sizes, same place in the algorithm) must be made identically from Fortran,
+   against the same BLAS library (the pixi OpenBLAS). Do not add, remove,
+   merge, or replace BLAS calls with loops or intrinsics (`matmul`,
+   `dot_product`), and do not replace SuperLU's own hand-written kernels
+   (e.g. `dlsolve`, `dmatvec` in `dmyblas2.c`) with BLAS or vice versa.
+   Call BLAS directly from Fortran (`call dgemm(...)`,
    `call dtrsv(...)`) with `integer(blasint)` arguments. Handle `#ifdef
    USE_VENDOR_BLAS` / `#else` the same way the C build is configured: vendor
    BLAS is always defined in CMake builds, including the internal CBLAS
@@ -118,6 +152,17 @@ port_tests/               -> comparison harness, extra coverage drivers, golden 
     a bug in the C code, reproduce it faithfully, add a `! NOTE(port):`
     comment and report it.
 12. Keep the C doc comments in condensed form at the top of each routine.
+13. **Readable and simple first; optimize later.** Phase 1 is about
+    correctness. Write straightforward, readable Fortran that mirrors the C
+    algorithm: plain loops, clear names, no clever tricks or premature
+    optimization. The code will later be optimized (together with LFortran's
+    optimizations) to beat the C version, so stick to plain, simple modern
+    Fortran: simple modules, `iso_c_binding`, `bind(C)`, allocatables and
+    pointers are fine. Simplicity and readability come first. Avoid OOP
+    (type-bound procedures, polymorphism; LFortran supports them, but we
+    avoid them for performance and simplicity), submodules (just use simple
+    modules), parameterized derived types, coarrays, `block` gymnastics and
+    heavy preprocessor magic beyond the fypp precision placeholders.
 
 ## Build integration
 
@@ -165,5 +210,11 @@ See the table at the end of this file, which is updated as WPs land.
 
 | WP | Status |
 |----|--------|
-| 0 | pending |
-| A–G | pending |
+| 0  | done   |
+| A  | in progress |
+| B  | in progress |
+| C  | in progress |
+| D  | in progress |
+| E  | in progress |
+| F  | in progress |
+| G  | in progress |

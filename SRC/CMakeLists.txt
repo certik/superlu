@@ -8,7 +8,7 @@ set(headers
     ${CMAKE_CURRENT_BINARY_DIR}/superlu_config.h
 )
 
-set(sources
+set(sources_shared
   superlu_timer.c
   util.c
   memory.c
@@ -35,7 +35,7 @@ if(enable_single)
     slu_sdefs.h
   )
 
-  list(APPEND sources
+  list(APPEND sources_s
     slacon2.c
     smach.c
     sgssv.c
@@ -85,7 +85,7 @@ if(enable_double)
     slu_ddefs.h
   )
 
-  list(APPEND sources
+  list(APPEND sources_d
     dlacon2.c
     dmach.c
     dgssv.c
@@ -136,7 +136,7 @@ if(enable_complex)
     slu_cdefs.h
   )
 
-  list(APPEND sources
+  list(APPEND sources_c
     clacon2.c
     scsum1.c
     icmax1.c
@@ -187,7 +187,7 @@ if(enable_complex16)
     slu_zdefs.h
   )
 
-  list(APPEND sources
+  list(APPEND sources_z
     zlacon2.c
     dzsum1.c
     izmax1.c
@@ -233,10 +233,22 @@ if(enable_complex16)
   )
 endif()
 
+set(sources ${sources_shared} ${sources_s} ${sources_d} ${sources_c} ${sources_z})
+
+if(enable_fortran_impl)
+  # Replace C files by their Fortran translations (see FORTRAN_PORT.md).
+  include(${CMAKE_CURRENT_SOURCE_DIR}/fortran/SelectFortranSources.cmake)
+endif()
+
 add_library(superlu ${sources})
 target_link_libraries(superlu PUBLIC ${BLAS_LIB} ${METIS_LIB})
 if (NOT WIN32)
   target_link_libraries(superlu PUBLIC m)
+endif ()
+if (enable_fortran_impl AND NOT BUILD_SHARED_LIBS)
+  # The static library contains Fortran objects: consumers that link with the
+  # C compiler (e.g. through find_package(superlu)) need the Fortran runtime.
+  target_link_libraries(superlu PUBLIC ${SUPERLU_FORTRAN_RUNTIME_LIBS})
 endif ()
 target_include_directories(superlu PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>

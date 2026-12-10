@@ -10,6 +10,16 @@ configure = "cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$COND
 build = { cmd = "cmake --build build -j", depends-on = ["configure"] }
 test = { cmd = "ctest --test-dir build -j --output-on-failure", depends-on = ["build"] }
 bench = { cmd = "bash benchmarks/run.sh", depends-on = ["build"] }
+# Fortran port (FORTRAN_PORT.md): C reference build vs. Fortran implementation
+configure-ref = "cmake -B build-ref -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$CONDA_PREFIX -Denable_fortran_impl=OFF"
+build-ref = { cmd = "cmake --build build-ref -j", depends-on = ["configure-ref"] }
+configure-f = "cmake -B build-f -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$CONDA_PREFIX -Denable_fortran_impl=ON"
+build-f = { cmd = "cmake --build build-f -j", depends-on = ["configure-f"] }
+test-f = { cmd = "ctest --test-dir build-f -j --output-on-failure", depends-on = ["build-f"] }
+compare = "bash port_tests/compare.sh"
+bench-ref = { cmd = "bash benchmarks/run.sh", env = { BUILD = "build-ref" }, depends-on = ["build-ref"] }
+bench-f = { cmd = "bash benchmarks/run.sh", env = { BUILD = "build-f" }, depends-on = ["build-f"] }
+bench-compare = { cmd = "bash benchmarks/compare.sh", depends-on = ["build-ref", "build-f"] }
 
 [dependencies]
 cmake = ">=4.5.1,<5"

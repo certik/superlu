@@ -1,0 +1,73 @@
+#:if CMPLX
+#:stop "xmach.fypp: no complex instance (only smach/dmach exist)"
+#:endif
+!> Translation of SRC/${P}$mach.c (precision template; phase 1 instantiates d).
+!>
+!> ${P}$mach returns ${K}$ machine parameters (C99 float.h constants):
+!>   'E' eps = relative machine precision     'S' sfmin = safe minimum
+!>   'B' base                                 'P' eps*base
+!>   'N' t = number of mantissa digits        'R' rnd (FLT_ROUNDS)
+!>   'M' emin                                 'U' rmin = underflow threshold
+!>   'L' emax                                 'O' rmax = overflow threshold
+!> As in C, only the first character is compared, case-sensitively
+!> (strncmp(cmach, "E", 1)); anything else calls input_error and returns 0.
+function ${P}$mach(cmach) bind(C, name="${P}$mach") result(rmach)
+    use iso_c_binding, only: c_char, c_int
+    use, intrinsic :: ieee_arithmetic, only: ieee_get_rounding_mode, &
+        ieee_round_type, ieee_nearest, ieee_to_zero, ieee_up, ieee_down, &
+        operator(==)
+    use superlu_kinds, only: ${K}$
+    use superlu_api, only: input_error
+    implicit none
+    character(kind=c_char), intent(in) :: cmach(*)
+    real(${K}$) :: rmach
+    real(${K}$) :: sfmin, small
+    integer(c_int) :: argument
+    type(ieee_round_type) :: rmode
+
+    select case (cmach(1))
+    case ("E")
+        rmach = epsilon(1.0_${K}$) * 0.5_${K}$
+    case ("S")
+        sfmin = tiny(1.0_${K}$)
+        small = 1.0_${K}$ / huge(1.0_${K}$)
+        if (small >= sfmin) then
+            ! Use SMALL plus a bit, to avoid the possibility of rounding
+            ! causing overflow when computing 1/sfmin.
+            sfmin = small * (epsilon(1.0_${K}$)*0.5_${K}$ + 1.0_${K}$)
+        end if
+        rmach = sfmin
+    case ("B")
+        rmach = radix(1.0_${K}$)
+    case ("P")
+        rmach = epsilon(1.0_${K}$) * 0.5_${K}$ * radix(1.0_${K}$)
+    case ("N")
+        rmach = digits(1.0_${K}$)
+    case ("R")
+        ! FLT_ROUNDS: 0 toward zero, 1 nearest, 2 upward, 3 downward
+        call ieee_get_rounding_mode(rmode)
+        if (rmode == ieee_nearest) then
+            rmach = 1
+        else if (rmode == ieee_to_zero) then
+            rmach = 0
+        else if (rmode == ieee_up) then
+            rmach = 2
+        else if (rmode == ieee_down) then
+            rmach = 3
+        else
+            rmach = -1
+        end if
+    case ("M")
+        rmach = minexponent(1.0_${K}$)
+    case ("U")
+        rmach = tiny(1.0_${K}$)
+    case ("L")
+        rmach = maxexponent(1.0_${K}$)
+    case ("O")
+        rmach = huge(1.0_${K}$)
+    case default
+        argument = 0
+        call input_error("${P}$mach" // achar(0), argument)
+        rmach = 0
+    end select
+end function ${P}$mach
