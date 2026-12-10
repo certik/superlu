@@ -1,0 +1,262 @@
+#:if CMPLX
+#:stop "xreadtriple.fypp: TODO complex"
+#:endif
+!> Translation of SRC/${P}$readtriple.c (precision template; phase 1 instantiates d).
+!>
+!> Read a matrix stored in triplet (coordinate) format from stdin (${P}$readtriple),
+!> and read a right-hand side vector from "b.dat" (${P}$readrhs).
+
+subroutine ${P}$readtriple(m, n, nonz, nzval, rowind, colptr) &
+        bind(C, name="${P}$readtriple")
+    use iso_c_binding, only: c_char, c_int, c_int64_t, c_ptr, c_null_char, &
+                             c_associated, c_f_pointer
+    use superlu_kinds, only: ${K}$, int_t, dp
+    use superlu_libc, only: libc_stdin, libc_stderr, libc_fgets, libc_fputs, &
+                            libc_exit, slu_print, NL
+    use superlu_fmt, only: fmt_d, fmt_e
+    use superlu_api, only: ${P}$allocateA
+    implicit none
+    integer(c_int), intent(out) :: m, n
+    integer(int_t), intent(out) :: nonz
+    type(c_ptr), intent(out) :: nzval, rowind, colptr
+
+    integer(int_t) :: j, k, jsize, nnz, nz, n_t
+    integer(c_int) :: ierr, zero_base
+    ${T}$, pointer :: a(:)
+    integer(int_t), pointer :: asub(:), xa(:)
+    ${T}$, allocatable :: val(:)
+    integer(c_int), allocatable :: row(:), col(:)
+    character(len=512) :: buf
+    character(len=128) :: tok
+    integer :: pos, buflen, ios
+    logical :: ok
+
+    buf = ""
+    pos = 1
+    buflen = 0
+    zero_base = 0
+
+    call next_token(libc_stdin, buf, pos, buflen, tok, ok)
+    read(tok, *, iostat=ios) n
+    call next_token(libc_stdin, buf, pos, buflen, tok, ok)
+    read(tok, *, iostat=ios) nonz
+
+    m = n
+    call slu_print("m " // fmt_d(m) // ", n " // fmt_d(n) // ", nonz " // &
+                   fmt_d(int(nonz, c_int64_t)) // NL)
+
+    call ${P}$allocateA(n, nonz, nzval, rowind, colptr)
+    n_t = int(n, int_t)
+    call c_f_pointer(colptr, xa, [n_t + 1_int_t])
+    xa(0:) => xa
+    if (nonz > 0) then
+        call c_f_pointer(nzval, a, [nonz])
+        a(0:) => a
+        call c_f_pointer(rowind, asub, [nonz])
+        asub(0:) => asub
+        allocate(val(0:nonz-1), row(0:nonz-1), col(0:nonz-1))
+    else
+        allocate(val(0:-1), row(0:-1), col(0:-1))
+    end if
+
+    do j = 0, n_t - 1
+        xa(j) = 0
+    end do
+
+    ! Read into the triplet array from stdin
+    nz = 0
+    do nnz = 0, nonz - 1
+        call next_token(libc_stdin, buf, pos, buflen, tok, ok)
+        read(tok, *, iostat=ios) row(nz)
+        call next_token(libc_stdin, buf, pos, buflen, tok, ok)
+        read(tok, *, iostat=ios) col(nz)
+        call next_token(libc_stdin, buf, pos, buflen, tok, ok)
+        read(tok, *, iostat=ios) val(nz)
+
+        if (nnz == 0) then
+            if (row(0) == 0 .or. col(0) == 0) then
+                zero_base = 1
+                call slu_print("triplet file: row/col indices are zero-based." // NL)
+            else
+                call slu_print("triplet file: row/col indices are one-based." // NL)
+            end if
+        end if
+
+        if (zero_base == 0) then
+            ! Change to 0-based indexing.
+            row(nz) = row(nz) - 1
+            col(nz) = col(nz) - 1
+        end if
+
+        if (row(nz) < 0 .or. row(nz) >= m .or. col(nz) < 0 .or. col(nz) >= n) then
+            ierr = libc_fputs("nz " // fmt_d(int(nz, c_int)) // ", (" // &
+                              fmt_d(row(nz)) // ", " // fmt_d(col(nz)) // ") = " // &
+                              fmt_e(real(val(nz), dp)) // " out of bound, removed" // &
+                              NL // c_null_char, libc_stderr)
+            call libc_exit(-1_c_int)
+        else
+            xa(col(nz)) = xa(col(nz)) + 1
+            nz = nz + 1
+        end if
+    end do
+
+    nonz = nz
+
+    ! Initialize the array of column pointers
+    k = 0
+    jsize = xa(0)
+    xa(0) = 0
+    do j = 1, n_t - 1
+        k = k + jsize
+        jsize = xa(j)
+        xa(j) = k
+    end do
+
+    ! Copy the triplets into the column oriented storage
+    do nz = 0, nonz - 1
+        j = int(col(nz), int_t)
+        k = xa(j)
+        asub(k) = int(row(nz), int_t)
+        a(k) = val(nz)
+        xa(j) = xa(j) + 1
+    end do
+
+    ! Reset the column pointers to the beginning of each column
+    do j = n_t, 1, -1
+        xa(j) = xa(j - 1)
+    end do
+    xa(0) = 0
+
+    deallocate(val, row, col)
+
+contains
+
+    subroutine next_token(fp_in, lbuf, lpos, llen, token, found)
+        type(c_ptr), intent(in) :: fp_in
+        character(len=*), intent(inout) :: lbuf
+        integer, intent(inout) :: lpos, llen
+        character(len=*), intent(out) :: token
+        logical, intent(out) :: found
+        character(kind=c_char) :: cbuf(512)
+        type(c_ptr) :: lp
+        integer :: k, tlen
+        character(len=1) :: ch
+
+        token = ""
+        found = .false.
+        do
+            do while (lpos <= llen)
+                ch = lbuf(lpos:lpos)
+                if (ch /= " " .and. ch /= achar(9) .and. &
+                    ch /= achar(10) .and. ch /= achar(13)) exit
+                lpos = lpos + 1
+            end do
+            if (lpos <= llen) exit
+            lp = libc_fgets(cbuf, 512_c_int, fp_in)
+            if (.not. c_associated(lp)) return
+            llen = 0
+            do k = 1, 512
+                if (cbuf(k) == c_null_char) exit
+                llen = llen + 1
+                lbuf(llen:llen) = cbuf(k)
+            end do
+            lpos = 1
+        end do
+
+        tlen = 0
+        do while (lpos <= llen)
+            ch = lbuf(lpos:lpos)
+            if (ch == " " .or. ch == achar(9) .or. &
+                ch == achar(10) .or. ch == achar(13)) exit
+            if (tlen < len(token)) then
+                tlen = tlen + 1
+                token(tlen:tlen) = ch
+            end if
+            lpos = lpos + 1
+        end do
+        found = (tlen > 0)
+    end subroutine next_token
+
+end subroutine ${P}$readtriple
+
+subroutine ${P}$readrhs(m, b) bind(C, name="${P}$readrhs")
+    use iso_c_binding, only: c_char, c_int, c_ptr, c_null_char, c_associated
+    use superlu_kinds, only: ${K}$
+    use superlu_libc, only: libc_fopen, libc_fclose, libc_fgets, libc_fputs, &
+                            libc_stderr, libc_exit, c_string, NL
+    implicit none
+    integer(c_int), value :: m
+    ${T}$ :: b(0:*)
+
+    type(c_ptr) :: fp
+    integer(c_int) :: i, ierr
+    character(len=512) :: buf
+    character(len=128) :: tok
+    integer :: pos, buflen, ios
+    logical :: ok
+
+    fp = libc_fopen(c_string("b.dat"), c_string("r"))
+    if (.not. c_associated(fp)) then
+        ierr = libc_fputs("dreadrhs: file does not exist" // NL // c_null_char, libc_stderr)
+        call libc_exit(-1_c_int)
+    end if
+
+    buf = ""
+    pos = 1
+    buflen = 0
+    do i = 0, m - 1
+        call next_token_rhs(fp, buf, pos, buflen, tok, ok)
+        read(tok, *, iostat=ios) b(i)
+    end do
+
+    ierr = libc_fclose(fp)
+
+contains
+
+    subroutine next_token_rhs(fp_in, lbuf, lpos, llen, token, found)
+        type(c_ptr), intent(in) :: fp_in
+        character(len=*), intent(inout) :: lbuf
+        integer, intent(inout) :: lpos, llen
+        character(len=*), intent(out) :: token
+        logical, intent(out) :: found
+        character(kind=c_char) :: cbuf(512)
+        type(c_ptr) :: lp
+        integer :: k, tlen
+        character(len=1) :: ch
+
+        token = ""
+        found = .false.
+        do
+            do while (lpos <= llen)
+                ch = lbuf(lpos:lpos)
+                if (ch /= " " .and. ch /= achar(9) .and. &
+                    ch /= achar(10) .and. ch /= achar(13)) exit
+                lpos = lpos + 1
+            end do
+            if (lpos <= llen) exit
+            lp = libc_fgets(cbuf, 512_c_int, fp_in)
+            if (.not. c_associated(lp)) return
+            llen = 0
+            do k = 1, 512
+                if (cbuf(k) == c_null_char) exit
+                llen = llen + 1
+                lbuf(llen:llen) = cbuf(k)
+            end do
+            lpos = 1
+        end do
+
+        tlen = 0
+        do while (lpos <= llen)
+            ch = lbuf(lpos:lpos)
+            if (ch == " " .or. ch == achar(9) .or. &
+                ch == achar(10) .or. ch == achar(13)) exit
+            if (tlen < len(token)) then
+                tlen = tlen + 1
+                token(tlen:tlen) = ch
+            end if
+            lpos = lpos + 1
+        end do
+        found = (tlen > 0)
+    end subroutine next_token_rhs
+
+end subroutine ${P}$readrhs

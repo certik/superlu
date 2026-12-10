@@ -1,0 +1,482 @@
+#:if CMPLX
+#:stop "xreadhb.fypp: TODO complex"
+#:endif
+!> Translation of SRC/${P}$readhb.c (precision template; phase 1 instantiates d).
+!>
+!> Read a matrix stored in Harwell-Boeing format, plus the exported helpers
+!> ${P}$DumpLine, ${P}$ParseIntFormat, ${P}$ParseFloatFormat, ${P}$ReadValues.
+
+!> Eat up the rest of the current line from fp.
+integer(c_int) function ${P}$DumpLine(fp) bind(C, name="${P}$DumpLine")
+    use iso_c_binding, only: c_int, c_ptr
+    use superlu_libc, only: libc_fgetc, LIBC_EOF
+    implicit none
+    type(c_ptr), value :: fp
+    integer(c_int) :: c
+
+    do
+        c = libc_fgetc(fp)
+        if (c == iachar(achar(10)) .or. c == LIBC_EOF) exit
+    end do
+    ${P}$DumpLine = 0
+end function ${P}$DumpLine
+
+!> Parse a Fortran integer format such as "(16I5)" into (num, size).
+integer(c_int) function ${P}$ParseIntFormat(buf, num, size) &
+        bind(C, name="${P}$ParseIntFormat")
+    use iso_c_binding, only: c_char, c_int
+    implicit none
+    character(kind=c_char) :: buf(*)
+    integer(c_int) :: num, size
+    integer :: idx
+
+    idx = 1
+    do while (buf(idx) /= "(")
+        idx = idx + 1
+    end do
+    idx = idx + 1
+    num = parse_int_at(buf, idx)
+
+    do while (buf(idx) /= "I" .and. buf(idx) /= "i")
+        idx = idx + 1
+    end do
+    idx = idx + 1
+    size = parse_int_at(buf, idx)
+
+    ${P}$ParseIntFormat = 0
+contains
+    integer(c_int) function parse_int_at(s, start_idx) result(val)
+        character(kind=c_char), intent(in) :: s(*)
+        integer, intent(in) :: start_idx
+        integer :: k, sign
+        character(len=1) :: ch
+
+        k = start_idx
+        do while (s(k) == " " .or. s(k) == achar(9))
+            k = k + 1
+        end do
+        sign = 1
+        if (s(k) == "-") then
+            sign = -1
+            k = k + 1
+        else if (s(k) == "+") then
+            k = k + 1
+        end if
+        val = 0
+        do
+            ch = s(k)
+            if (ch < "0" .or. ch > "9") exit
+            val = val * 10 + (iachar(ch) - iachar("0"))
+            k = k + 1
+        end do
+        val = sign * val
+    end function parse_int_at
+end function ${P}$ParseIntFormat
+
+!> Parse a Fortran float format such as "(5E15.8)" or "(1P4D20.12)" into (num, size).
+integer(c_int) function ${P}$ParseFloatFormat(buf, num, size) &
+        bind(C, name="${P}$ParseFloatFormat")
+    use iso_c_binding, only: c_char, c_int
+    implicit none
+    character(kind=c_char) :: buf(*)
+    integer(c_int) :: num, size
+    integer :: idx
+
+    idx = 1
+    do while (buf(idx) /= "(")
+        idx = idx + 1
+    end do
+    idx = idx + 1
+    num = parse_int_at(buf, idx)
+
+    do while (buf(idx) /= "E" .and. buf(idx) /= "e" .and. &
+              buf(idx) /= "D" .and. buf(idx) /= "d" .and. &
+              buf(idx) /= "F" .and. buf(idx) /= "f")
+        ! May find kP before nE/nD/nF, like (1P6F13.6). In this case the
+        ! num picked up refers to P, which should be skipped.
+        if (buf(idx) == "p" .or. buf(idx) == "P") then
+            idx = idx + 1
+            num = parse_int_at(buf, idx)
+        else
+            idx = idx + 1
+        end if
+    end do
+    idx = idx + 1
+    size = parse_int_at(buf, idx)
+
+    ${P}$ParseFloatFormat = 0
+contains
+    integer(c_int) function parse_int_at(s, start_idx) result(val)
+        character(kind=c_char), intent(in) :: s(*)
+        integer, intent(in) :: start_idx
+        integer :: k, sign
+        character(len=1) :: ch
+
+        k = start_idx
+        do while (s(k) == " " .or. s(k) == achar(9))
+            k = k + 1
+        end do
+        sign = 1
+        if (s(k) == "-") then
+            sign = -1
+            k = k + 1
+        else if (s(k) == "+") then
+            k = k + 1
+        end if
+        val = 0
+        do
+            ch = s(k)
+            if (ch < "0" .or. ch > "9") exit
+            val = val * 10 + (iachar(ch) - iachar("0"))
+            k = k + 1
+        end do
+        val = sign * val
+    end function parse_int_at
+end function ${P}$ParseFloatFormat
+
+!> Read n floating-point values in fixed-width format (perline items of width persize).
+integer(c_int) function ${P}$ReadValues(fp, n, destination, perline, persize) &
+        bind(C, name="${P}$ReadValues")
+    use iso_c_binding, only: c_char, c_int, c_ptr, c_null_char, c_associated
+    use superlu_kinds, only: ${K}$
+    use superlu_libc, only: libc_fgets, libc_strtod
+    implicit none
+    type(c_ptr), value :: fp
+    integer(c_int), value :: n, perline, persize
+    ${T}$ :: destination(0:*)
+    integer(c_int) :: i, j, s, k
+    character(kind=c_char) :: cbuf(100), itembuf(100)
+    type(c_ptr) :: p, endptr
+
+    i = 0
+    do while (i < n)
+        p = libc_fgets(cbuf, 100_c_int, fp)
+        if (.not. c_associated(p)) cbuf(1) = c_null_char
+        do j = 0, perline - 1
+            if (i >= n) exit
+            s = j * persize
+            do k = 1, persize
+                if (cbuf(s + k) == "D" .or. cbuf(s + k) == "d") then
+                    itembuf(k) = "E"
+                else
+                    itembuf(k) = cbuf(s + k)
+                end if
+            end do
+            itembuf(persize + 1) = c_null_char
+            destination(i) = real(libc_strtod(itembuf, endptr), ${K}$)
+            i = i + 1
+        end do
+    end do
+
+    ${P}$ReadValues = 0
+end function ${P}$ReadValues
+
+!> Read a matrix stored in Harwell-Boeing format from fp and close fp.
+subroutine ${P}$readhb(fp, nrow, ncol, nonz, nzval, rowind, colptr) &
+        bind(C, name="${P}$readhb")
+    use iso_c_binding, only: c_char, c_int, c_int64_t, c_size_t, c_ptr, &
+                             c_null_char, c_associated, c_f_pointer, c_sizeof
+    use superlu_kinds, only: ${K}$, int_t, dp
+    use superlu_libc, only: libc_fgets, libc_fputs, libc_fclose, libc_stdout, &
+                            slu_print, c_string, NL
+    use superlu_fmt, only: fmt_d, fmt_e
+    use superlu_api, only: ${P}$DumpLine, ${P}$ParseIntFormat, ${P}$ParseFloatFormat, &
+                           ${P}$ReadValues, ${P}$allocateA, intMalloc, superlu_malloc, &
+                           superlu_free, superlu_abort_and_exit
+    implicit none
+    type(c_ptr), value :: fp
+    integer(c_int), intent(out) :: nrow, ncol
+    integer(int_t), intent(out) :: nonz
+    type(c_ptr), intent(out) :: nzval, rowind, colptr
+
+    integer(c_int) :: i, numer_lines, rhscrd, tmp, ierr
+    integer(c_int) :: colnum, colsize, rownum, rowsize, valnum, valsize
+    character(kind=c_char) :: cbuf(100), fmtbuf(21)
+    character(len=100) :: fbuf
+    character(len=3) :: mtype
+    logical :: sym
+    type(c_ptr) :: p
+    integer(int_t), pointer :: colptr_f(:), rowind_f(:)
+    ${T}$, pointer :: nzval_f(:)
+
+    numer_lines = 0
+    rhscrd = 0
+
+    ! Line 1
+    p = libc_fgets(cbuf, 100_c_int, fp)
+    ierr = libc_fputs(cbuf, libc_stdout)
+
+    ! Line 2
+    call read_line_fstr(fp, fbuf)
+    do i = 0, 4
+        tmp = parse_field_int(fbuf(i*14 + 1 : (i+1)*14))
+        if (i == 3) numer_lines = tmp
+        if (i == 4 .and. tmp /= 0) rhscrd = tmp
+    end do
+
+    ! Line 3
+    call read_line_fstr(fp, fbuf)
+    mtype = fbuf(1:3)
+    nrow = parse_field_int(fbuf(15:28))
+    ncol = parse_field_int(fbuf(29:42))
+    nonz = parse_field_int64(fbuf(43:56))
+    tmp  = parse_field_int(fbuf(57:70))
+
+    if (tmp /= 0) then
+        call slu_print("This is not an assembled matrix!" // NL)
+    end if
+    if (nrow /= ncol) then
+        call slu_print("Matrix is not square." // NL)
+    end if
+
+    ! Allocate storage for the three arrays (nzval, rowind, colptr)
+    call ${P}$allocateA(ncol, nonz, nzval, rowind, colptr)
+
+    ! Line 4: format statement
+    call read_line_fstr(fp, fbuf)
+    call copy_to_cbuf(fbuf(1:16), fmtbuf)
+    ierr = ${P}$ParseIntFormat(fmtbuf, colnum, colsize)
+    call copy_to_cbuf(fbuf(17:32), fmtbuf)
+    ierr = ${P}$ParseIntFormat(fmtbuf, rownum, rowsize)
+    call copy_to_cbuf(fbuf(33:52), fmtbuf)
+    ierr = ${P}$ParseFloatFormat(fmtbuf, valnum, valsize)
+
+    ! Line 5: right-hand side
+    if (rhscrd /= 0) ierr = ${P}$DumpLine(fp)
+
+    call c_f_pointer(colptr, colptr_f, [int(ncol, int_t) + 1_int_t])
+    colptr_f(0:) => colptr_f
+    call read_vector(fp, int(ncol, int_t) + 1_int_t, colptr_f, colnum, colsize)
+
+    if (nonz > 0) then
+        call c_f_pointer(rowind, rowind_f, [nonz])
+        rowind_f(0:) => rowind_f
+        call read_vector(fp, nonz, rowind_f, rownum, rowsize)
+
+        if (numer_lines /= 0) then
+            call c_f_pointer(nzval, nzval_f, [nonz])
+            nzval_f(0:) => nzval_f
+            ierr = ${P}$ReadValues(fp, int(nonz, c_int), nzval_f, valnum, valsize)
+        end if
+    end if
+
+    sym = (mtype(2:2) == "S" .or. mtype(2:2) == "s")
+    if (sym) then
+        call form_full_a(ncol, nonz, nzval, rowind, colptr)
+    end if
+
+    ierr = libc_fclose(fp)
+
+contains
+
+    subroutine read_line_fstr(fp_in, out_str)
+        type(c_ptr), intent(in) :: fp_in
+        character(len=100), intent(out) :: out_str
+        character(kind=c_char) :: lbuf(100)
+        type(c_ptr) :: lp
+        integer :: k, dummy
+        logical :: saw_nl
+
+        out_str = ""
+        lp = libc_fgets(lbuf, 100_c_int, fp_in)
+        if (.not. c_associated(lp)) return
+        saw_nl = .false.
+        do k = 1, 100
+            if (lbuf(k) == c_null_char) exit
+            if (lbuf(k) == achar(10)) then
+                saw_nl = .true.
+                exit
+            end if
+            if (lbuf(k) /= achar(13)) out_str(k:k) = lbuf(k)
+        end do
+        if (.not. saw_nl) dummy = ${P}$DumpLine(fp_in)
+    end subroutine read_line_fstr
+
+    subroutine copy_to_cbuf(src, dst)
+        character(len=*), intent(in) :: src
+        character(kind=c_char), intent(out) :: dst(*)
+        integer :: k
+        do k = 1, len(src)
+            dst(k) = src(k:k)
+        end do
+        dst(len(src) + 1) = c_null_char
+    end subroutine copy_to_cbuf
+
+    integer(c_int) function parse_field_int(field) result(val)
+        character(len=*), intent(in) :: field
+        val = int(parse_field_int64(field), c_int)
+    end function parse_field_int
+
+    integer(int_t) function parse_field_int64(field) result(val)
+        character(len=*), intent(in) :: field
+        integer :: k, nlen
+        integer(int_t) :: sign
+        character(len=1) :: ch
+
+        nlen = len(field)
+        k = 1
+        do while (k <= nlen)
+            ch = field(k:k)
+            if (ch /= " " .and. ch /= achar(9)) exit
+            k = k + 1
+        end do
+        sign = 1_int_t
+        if (k <= nlen) then
+            if (field(k:k) == "-") then
+                sign = -1_int_t
+                k = k + 1
+            else if (field(k:k) == "+") then
+                k = k + 1
+            end if
+        end if
+        val = 0_int_t
+        do while (k <= nlen)
+            ch = field(k:k)
+            if (ch < "0" .or. ch > "9") exit
+            val = val * 10_int_t + int(iachar(ch) - iachar("0"), int_t)
+            k = k + 1
+        end do
+        val = sign * val
+    end function parse_field_int64
+
+    subroutine read_vector(fp_in, n_items, where, perline, persize)
+        type(c_ptr), intent(in) :: fp_in
+        integer(int_t), intent(in) :: n_items
+        integer(int_t), intent(out) :: where(0:)
+        integer(c_int), intent(in) :: perline, persize
+        integer(int_t) :: idx, item
+        integer(c_int) :: j, s, e, k
+        character(kind=c_char) :: lbuf(100)
+        character(len=100) :: lfbuf
+        type(c_ptr) :: lp
+
+        idx = 0
+        do while (idx < n_items)
+            lp = libc_fgets(lbuf, 100_c_int, fp_in)
+            lfbuf = ""
+            if (c_associated(lp)) then
+                do k = 1, 100
+                    if (lbuf(k) == c_null_char .or. lbuf(k) == achar(10) .or. &
+                        lbuf(k) == achar(13)) exit
+                    lfbuf(k:k) = lbuf(k)
+                end do
+            end if
+            do j = 0, perline - 1
+                if (idx >= n_items) exit
+                s = j * persize + 1
+                e = (j + 1) * persize
+                item = parse_field_int64(lfbuf(s:e))
+                where(idx) = item - 1_int_t
+                idx = idx + 1_int_t
+            end do
+        end do
+    end subroutine read_vector
+
+    subroutine form_full_a(n, nonz_io, nzval_io, rowind_io, colptr_io)
+        integer(c_int), intent(in) :: n
+        integer(int_t), intent(inout) :: nonz_io
+        type(c_ptr), intent(inout) :: nzval_io, rowind_io, colptr_io
+
+        integer(int_t) :: ii, jj, kk, col, new_nnz, n_t
+        integer(int_t), allocatable :: marker(:), t_colptr(:), t_rowind(:)
+        ${T}$, allocatable :: t_val(:)
+        integer(int_t), pointer :: al_rowind(:), al_colptr(:)
+        ${T}$, pointer :: al_val(:)
+        type(c_ptr) :: a_colptr_c, a_rowind_c, a_val_c
+        integer(int_t), pointer :: a_colptr(:), a_rowind(:)
+        ${T}$, pointer :: a_val(:)
+
+        n_t = int(n, int_t)
+        call c_f_pointer(rowind_io, al_rowind, [nonz_io])
+        al_rowind(0:) => al_rowind
+        call c_f_pointer(colptr_io, al_colptr, [n_t + 1_int_t])
+        al_colptr(0:) => al_colptr
+        call c_f_pointer(nzval_io, al_val, [nonz_io])
+        al_val(0:) => al_val
+
+        allocate(marker(0:n_t), t_colptr(0:n_t), t_rowind(0:nonz_io-1), t_val(0:nonz_io-1))
+
+        ! Get counts of each column of T, and set up column pointers
+        do ii = 0, n_t - 1
+            marker(ii) = 0
+        end do
+        do jj = 0, n_t - 1
+            do ii = al_colptr(jj), al_colptr(jj + 1) - 1
+                marker(al_rowind(ii)) = marker(al_rowind(ii)) + 1
+            end do
+        end do
+        t_colptr(0) = 0
+        do ii = 0, n_t - 1
+            t_colptr(ii + 1) = t_colptr(ii) + marker(ii)
+            marker(ii) = t_colptr(ii)
+        end do
+
+        ! Transpose matrix A to T
+        do jj = 0, n_t - 1
+            do ii = al_colptr(jj), al_colptr(jj + 1) - 1
+                col = al_rowind(ii)
+                t_rowind(marker(col)) = jj
+                t_val(marker(col)) = al_val(ii)
+                marker(col) = marker(col) + 1
+            end do
+        end do
+
+        new_nnz = nonz_io * 2_int_t - n_t
+        a_colptr_c = intMalloc(n_t + 1_int_t)
+        if (.not. c_associated(a_colptr_c)) then
+            call superlu_abort_and_exit(c_string("SUPERLU_MALLOC a_colptr[]"))
+        end if
+        a_rowind_c = intMalloc(new_nnz)
+        if (.not. c_associated(a_rowind_c)) then
+            call superlu_abort_and_exit(c_string("SUPERLU_MALLOC fails for a_rowind[]"))
+        end if
+        a_val_c = superlu_malloc(int(new_nnz, c_size_t) * c_sizeof(0.0_${K}$))
+        if (.not. c_associated(a_val_c)) then
+            call superlu_abort_and_exit(c_string("SUPERLU_MALLOC fails for a_val[]"))
+        end if
+
+        call c_f_pointer(a_colptr_c, a_colptr, [n_t + 1_int_t])
+        a_colptr(0:) => a_colptr
+        call c_f_pointer(a_rowind_c, a_rowind, [new_nnz])
+        a_rowind(0:) => a_rowind
+        call c_f_pointer(a_val_c, a_val, [new_nnz])
+        a_val(0:) => a_val
+
+        a_colptr(0) = 0
+        kk = 0
+        do jj = 0, n_t - 1
+            do ii = t_colptr(jj), t_colptr(jj + 1) - 1
+                if (t_rowind(ii) /= jj) then
+                    a_rowind(kk) = t_rowind(ii)
+                    a_val(kk) = t_val(ii)
+                    if (abs(a_val(kk)) < 4.047e-300_${K}$) then
+                        call slu_print(fmt_d(int(kk, c_int), 5) // ": " // &
+                                       fmt_e(real(a_val(kk), dp)) // NL)
+                    end if
+                    kk = kk + 1
+                end if
+            end do
+
+            do ii = al_colptr(jj), al_colptr(jj + 1) - 1
+                a_rowind(kk) = al_rowind(ii)
+                a_val(kk) = al_val(ii)
+                kk = kk + 1
+            end do
+
+            a_colptr(jj + 1) = kk
+        end do
+
+        call slu_print("FormFullA: new_nnz = " // fmt_d(int(new_nnz, c_int64_t)) // NL)
+
+        call superlu_free(nzval_io)
+        call superlu_free(rowind_io)
+        call superlu_free(colptr_io)
+        deallocate(marker, t_colptr, t_rowind, t_val)
+
+        nzval_io = a_val_c
+        rowind_io = a_rowind_c
+        colptr_io = a_colptr_c
+        nonz_io = new_nnz
+    end subroutine form_full_a
+
+end subroutine ${P}$readhb
