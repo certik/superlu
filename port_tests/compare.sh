@@ -17,10 +17,11 @@
 #    bit-identical numerical output (values are printed with 17 digits and
 #    hashed).
 #
-# OpenBLAS is pinned to its Haswell (AVX2) kernels: the AVX-512 kernels that
-# OpenBLAS picks by default on newer CPUs round differently depending on the
-# alignment of the arrays, so heap layout differences between two binaries
-# would show up as last-bit differences.
+# OpenBLAS is pinned to its PRESCOTT (SSE2, 16-byte aligned) kernels for the
+# bit-exact comparison: AVX-512 (64-byte) and Haswell AVX2 (32-byte) kernels
+# peel to >16-byte alignment while glibc malloc is 16-byte aligned, so heap
+# layout differences between two binaries show up as 1-ULP differences in
+# reductions like dasum.
 #
 # Exits nonzero on any failure or difference.  Outputs are kept in
 # build-f/port_compare/<pair>/{ref,f}/<name>.out for inspection.
@@ -39,7 +40,7 @@ EX=$ROOT/EXAMPLE
 DATA=$ROOT/port_tests/data
 OUT0=$ROOT/build-f/port_compare
 export OPENBLAS_NUM_THREADS=1
-export OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-Haswell}
+export OPENBLAS_CORETYPE=${OPENBLAS_CORETYPE:-PRESCOTT}
 PAIRS="vendor"
 [ -z "${NO_CBLAS:-}" ] && PAIRS="vendor cblas"
 
