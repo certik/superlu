@@ -236,3 +236,29 @@ All **58 / 58** shared and double-precision `SRC/` files are translated to Fortr
   | 100×100 | 10,000 | 0.01197 | 0.01267 | 1.06 | 0.0005 | 0.0005 | 1.00 |
   | 200×200 | 40,000 | 0.07101 | 0.07279 | 1.03 | 0.0039 | 0.0032 | 0.82 |
   | 400×400 | 160,000 | 0.44826 | 0.46186 | 1.03 | 0.0198 | 0.0194 | 0.98 |
+
+### LFortran bring-up and optimization
+
+Tested with LFortran 0.69.0 (`/home/ondrej/repos/lfortran-25`, branch `superlu-perf`, LLVM 11.1.0) using `--separate-compilation --legacy-array-sections`:
+
+* **Correctness (default mode):** **26/26 CTest passed**, **53/53 compare cases bit-identical** against C (`build-ref`). LFortran's runtime bounds checker caught a `c_f_pointer` length bug in `xpivotgrowth.fypp` for singular matrices, which was fixed.
+* **`--fast --no-fast-math`:** **26/26 CTest passed**, **53/53 compare cases bit-identical**.
+* **`--fast`:** **25/26 CTest passed** (all 24 SuperLU tests + `port_layout_check` pass; only `port_fmt_check` fails on `inf`/`nan` under fast-math, matching GFortran `-O3 -march=native -ffast-math`).
+* **Compiler optimizations added to LFortran (`superlu-perf`):**
+  1. `e2a3299b80` — `codegen/llvm_utils.cpp`: restrict `known_underalignment` to `AllocaInst` and `GlobalVariable` so normal heap pointers, loaded data pointers, and dummy arguments keep natural ABI alignment instead of `align 1`.
+  2. `f81c398ae2` — `pass/pass_array_by_data.cpp`: allow required `contiguous` pointer arguments (e.g. `c_f_pointer` targets in `colamd.f90`) in `can_edit_call` so host calls dispatch to the specialized raw-pointer clone.
+  * Verified: 412/412 `test_lfortran` unit test cases (7,525/7,525 assertions) pass.
+* **SuperLU Fortran improvements (bit-identical under `--no-fast-math`, identical BLAS calls):**
+  * Marked `c_f_pointer` pointers `contiguous` in `colamd.f90`.
+  * Extracted non-`bind(C)` internal worker subroutines `panel_bmod_core` (`xpanel_bmod.fypp`) and `sp_trsv_core` (`xsp_blas2.fypp`) so Fortran compilers apply full `noalias` metadata to all array arguments, and accumulated `xj = x(jcol)` in a scalar register in `sp_dtrsv`'s transpose loops.
+* **Note on LLVM 11 CPU detection:** On AMD Ryzen 9 9955HX (Zen 5), LLVM 11's `getHostCPUName()` falls back to `skylake-avx512`, causing slow AVX-512 `vpscatterdd` in `colamd`; passing `--mcpu=znver2` avoids this (21% speedup on `colamd`).
+
+Pinned single-core (`taskset -c 0`, `OPENBLAS_NUM_THREADS=1`) 400×400 Laplacian (n = 160,000, 3-run min):
+
+| Compiler | `read` | `perm` | **`fact`** | `solve` | `rfs` | `cond` | **Total** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C (`-O3`) | 0.0527 | 0.0312 | 0.4644 | 0.0209 | 0.1356 | 0.0675 | 0.7796 |
+| C (`-O3 -march=native -ffast-math`) | 0.0437 | 0.0258 | 0.4861 | 0.0222 | 0.1342 | 0.0684 | 0.7869 |
+| GFortran (`-O3 -march=native -ffast-math`) | 0.0505 | 0.0294 | 0.4627 | 0.0205 | 0.1158 | 0.0630 | 0.7480 |
+| Flang (`-O3 -march=native -ffast-math`) | 0.0435 | 0.0357 | 0.4733 | 0.0201 | 0.1184 | 0.0635 | 0.7610 |
+| **LFortran (`--fast --mcpu=znver2`)** | 0.0512 | 0.0285 | **0.4485** | 0.0202 | 0.1256 | 0.0663 | **0.7469** |

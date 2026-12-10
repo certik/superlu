@@ -1243,7 +1243,7 @@ contains
         type(c_ptr), value :: A_ptr, p_ptr, knobs_ptr, stats_ptr
         integer(int_t) :: res
 
-        integer(int_t), pointer :: stats(:), A(:), p(:)
+        integer(int_t), pointer, contiguous :: stats(:), A(:), p(:)
         real(dp), pointer :: knobs_in(:)
         real(dp), target :: knobs(0:COLAMD_KNOBS - 1)
         type(Colamd_Row), allocatable :: Row(:)

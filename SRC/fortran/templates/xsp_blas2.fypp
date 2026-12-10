@@ -36,7 +36,7 @@ function sp_${P}$trsv(uplo, trans, diag, L, U, x, stat, info) &
     integer(int_t), pointer :: U_colptr(:), U_rowind(:)
     real(c_float), pointer :: ops(:)
     integer(blasint) :: incx, incy, nrow, nsupr, nsupc
-    ${T}$ :: alpha, beta
+    ${T}$ :: alpha, beta, xj
     integer(c_int) :: irow, jcol, fsupc, ii
     integer(int_t) :: luptr, istart, i, k, iptr
     ${T}$, allocatable :: work(:)
@@ -91,16 +91,47 @@ function sp_${P}$trsv(uplo, trans, diag, L, U, x, stat, info) &
     allocate(work(0:max(0_int_t, L%nrow - 1)))
     if (L%nrow > 0) work = 0.0_${K}$
 
-    if (trans(1) == 'N') then
-        ! Form x := inv(A)*x.
-        if (uplo(1) == 'L') then
-            ! Form x := inv(L)*x
-            if (L%nrow == 0) then
-                deallocate(work)
-                return
-            end if
+    call sp_trsv_core(uplo(1), trans(1), L%nrow, U%nrow, Lstore%nsuper, &
+                      L_sup_to_col, L_rowind_colptr, L_nzval_colptr, L_rowind, Lval, &
+                      U_colptr, U_rowind, Uval, x, work, solve_ops)
 
-            do k = 0, Lstore%nsuper
+    call c_f_pointer(stat%ops, ops, [NPHASES])
+    ops(0:) => ops
+    ops(SOLVE) = ops(SOLVE) + solve_ops
+    deallocate(work)
+
+contains
+
+    subroutine sp_trsv_core(uplo_c, trans_c, l_nrow, u_nrow, nsuper, &
+                            L_sup_to_col, L_rowind_colptr, L_nzval_colptr, L_rowind, Lval, &
+                            U_colptr, U_rowind, Uval, x, work, solve_ops)
+        character(kind=c_char), intent(in) :: uplo_c, trans_c
+        integer(c_int), intent(in) :: l_nrow, u_nrow, nsuper
+        integer(c_int), intent(in) :: L_sup_to_col(0:*)
+        integer(int_t), intent(in) :: L_rowind_colptr(0:*), L_nzval_colptr(0:*), L_rowind(0:*)
+        ${T}$, intent(in) :: Lval(0:*)
+        integer(int_t), intent(in) :: U_colptr(0:*), U_rowind(0:*)
+        ${T}$, intent(in) :: Uval(0:*)
+        ${T}$, intent(inout) :: x(0:*), work(0:*)
+        real(c_float), intent(inout) :: solve_ops
+
+        integer(blasint) :: incx, incy, nrow, nsupr, nsupc
+        ${T}$ :: alpha, beta, xj
+        integer(c_int) :: irow, jcol, fsupc
+        integer(int_t) :: luptr, istart, i, k, iptr
+
+        incx = 1_blasint
+        incy = 1_blasint
+        alpha = 1.0_${K}$
+        beta = 1.0_${K}$
+
+        if (trans_c == 'N') then
+            ! Form x := inv(A)*x.
+            if (uplo_c == 'L') then
+                ! Form x := inv(L)*x
+                if (l_nrow == 0) return
+
+                do k = 0, nsuper
                 fsupc = L_sup_to_col(k)
                 istart = L_rowind_colptr(fsupc)
                 nsupr = int(L_rowind_colptr(fsupc + 1) - istart, blasint)
@@ -119,15 +150,15 @@ function sp_${P}$trsv(uplo, trans, diag, L, U, x, stat, info) &
                     end do
                 else
                     if (SUPERLU_USE_VENDOR_BLAS) then
-                        call ${P}$trsv('L', 'N', 'U', nsupc, Lval(luptr:), nsupr, &
+                        call ${P}$trsv('L', 'N', 'U', nsupc, Lval(luptr), nsupr, &
                                        x(fsupc), incx)
-                        call ${P}$gemv('N', nrow, nsupc, alpha, Lval(luptr + nsupc:), &
+                        call ${P}$gemv('N', nrow, nsupc, alpha, Lval(luptr + nsupc), &
                                        nsupr, x(fsupc), incx, beta, work(0), incy)
                     else
                         call ${P}$lsolve(int(nsupr, c_int), int(nsupc, c_int), &
-                                         Lval(luptr:), x(fsupc))
+                                         Lval(luptr), x(fsupc))
                         call ${P}$matvec(int(nsupr, c_int), int(nsupr - nsupc, c_int), &
-                                         int(nsupc, c_int), Lval(luptr + nsupc:), &
+                                         int(nsupc, c_int), Lval(luptr + nsupc), &
                                          x(fsupc), work(0))
                     end if
 
@@ -142,12 +173,9 @@ function sp_${P}$trsv(uplo, trans, diag, L, U, x, stat, info) &
             end do
         else
             ! Form x := inv(U)*x
-            if (U%nrow == 0) then
-                deallocate(work)
-                return
-            end if
+            if (u_nrow == 0) return
 
-            do k = Lstore%nsuper, 0, -1
+            do k = nsuper, 0, -1
                 fsupc = L_sup_to_col(k)
                 nsupr = int(L_rowind_colptr(fsupc + 1) - L_rowind_colptr(fsupc), blasint)
                 nsupc = int(L_sup_to_col(k + 1) - fsupc, blasint)
@@ -163,11 +191,11 @@ function sp_${P}$trsv(uplo, trans, diag, L, U, x, stat, info) &
                     end do
                 else
                     if (SUPERLU_USE_VENDOR_BLAS) then
-                        call ${P}$trsv('U', 'N', 'N', nsupc, Lval(luptr:), nsupr, &
+                        call ${P}$trsv('U', 'N', 'N', nsupc, Lval(luptr), nsupr, &
                                        x(fsupc), incx)
                     else
                         call ${P}$usolve(int(nsupr, c_int), int(nsupc, c_int), &
-                                         Lval(luptr:), x(fsupc))
+                                         Lval(luptr), x(fsupc))
                     end if
 
                     do jcol = fsupc, L_sup_to_col(k + 1) - 1
@@ -182,14 +210,11 @@ function sp_${P}$trsv(uplo, trans, diag, L, U, x, stat, info) &
         end if
     else
         ! Form x := inv(A')*x
-        if (uplo(1) == 'L') then
+        if (uplo_c == 'L') then
             ! Form x := inv(L')*x
-            if (L%nrow == 0) then
-                deallocate(work)
-                return
-            end if
+            if (l_nrow == 0) return
 
-            do k = Lstore%nsuper, 0, -1
+            do k = nsuper, 0, -1
                 fsupc = L_sup_to_col(k)
                 istart = L_rowind_colptr(fsupc)
                 nsupr = int(L_rowind_colptr(fsupc + 1) - istart, blasint)
@@ -200,27 +225,26 @@ function sp_${P}$trsv(uplo, trans, diag, L, U, x, stat, info) &
 
                 do jcol = fsupc, L_sup_to_col(k + 1) - 1
                     iptr = istart + nsupc
+                    xj = x(jcol)
                     do i = L_nzval_colptr(jcol) + nsupc, L_nzval_colptr(jcol + 1) - 1
                         irow = int(L_rowind(iptr), c_int)
-                        x(jcol) = x(jcol) - x(irow) * Lval(i)
+                        xj = xj - x(irow) * Lval(i)
                         iptr = iptr + 1
                     end do
+                    x(jcol) = xj
                 end do
 
                 if (nsupc > 1) then
                     solve_ops = solve_ops + real(nsupc * (nsupc - 1), c_float)
-                    call ${P}$trsv('L', 'T', 'U', nsupc, Lval(luptr:), nsupr, &
+                    call ${P}$trsv('L', 'T', 'U', nsupc, Lval(luptr), nsupr, &
                                    x(fsupc), incx)
                 end if
             end do
         else
             ! Form x := inv(U')*x
-            if (U%nrow == 0) then
-                deallocate(work)
-                return
-            end if
+            if (u_nrow == 0) return
 
-            do k = 0, Lstore%nsuper
+            do k = 0, nsuper
                 fsupc = L_sup_to_col(k)
                 nsupr = int(L_rowind_colptr(fsupc + 1) - L_rowind_colptr(fsupc), blasint)
                 nsupc = int(L_sup_to_col(k + 1) - fsupc, blasint)
@@ -228,10 +252,12 @@ function sp_${P}$trsv(uplo, trans, diag, L, U, x, stat, info) &
 
                 do jcol = fsupc, L_sup_to_col(k + 1) - 1
                     solve_ops = solve_ops + real(2 * (U_colptr(jcol + 1) - U_colptr(jcol)), c_float)
+                    xj = x(jcol)
                     do i = U_colptr(jcol), U_colptr(jcol + 1) - 1
                         irow = int(U_rowind(i), c_int)
-                        x(jcol) = x(jcol) - x(irow) * Uval(i)
+                        xj = xj - x(irow) * Uval(i)
                     end do
+                    x(jcol) = xj
                 end do
 
                 solve_ops = solve_ops + real(nsupc * (nsupc + 1), c_float)
@@ -239,17 +265,13 @@ function sp_${P}$trsv(uplo, trans, diag, L, U, x, stat, info) &
                 if (nsupc == 1) then
                     x(fsupc) = x(fsupc) / Lval(luptr)
                 else
-                    call ${P}$trsv('U', 'T', 'N', nsupc, Lval(luptr:), nsupr, &
+                    call ${P}$trsv('U', 'T', 'N', nsupc, Lval(luptr), nsupr, &
                                    x(fsupc), incx)
                 end if
             end do
         end if
     end if
-
-    call c_f_pointer(stat%ops, ops, [NPHASES])
-    ops(0:) => ops
-    ops(SOLVE) = ops(SOLVE) + solve_ops
-    deallocate(work)
+    end subroutine sp_trsv_core
 end function sp_${P}$trsv
 
 

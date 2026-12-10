@@ -23,21 +23,10 @@ subroutine ${P}$panel_bmod(m, w, jcol, nseg, dense, tempv, segrep, repfnz, &
     type(GlobalLU_t) :: Glu
     type(SuperLUStat_t) :: stat
 
-    integer(blasint) :: incx, incy, nsupr, nrow, segsze, block_nrow
-    ${T}$ :: alpha, beta, ukj, ukj1, ukj2
-    integer(c_int) :: k, ksub, fsupc, nsupc, krep
-    integer(int_t) :: luptr, luptr1, luptr2, lptr, krep_ind
-    integer(c_int) :: kfnz, irow, no_zeros, jj
-    integer(int_t) :: isub, isub1, i, col_off, tri_off, matvec_off
-    integer(c_int) :: ldaTmp, r_ind, r_hi, maxsuper, rowblk, colblk
-    integer(c_int), pointer :: xsup(:), supno(:)
-    integer(int_t), pointer :: lsub(:), xlsub(:), xlusup(:)
+    integer(c_int), pointer, contiguous :: xsup(:), supno(:)
+    integer(int_t), pointer, contiguous :: lsub(:), xlsub(:), xlusup(:)
     ${T}$, pointer, contiguous :: lusup(:)
-    real(c_float), pointer :: ops(:)
-    ${T}$, parameter :: zero = 0.0_${K}$, one = 1.0_${K}$
-
-    incx = 1_blasint
-    incy = 1_blasint
+    real(c_float), pointer, contiguous :: ops(:)
 
     call c_f_pointer(Glu%xsup, xsup, [Glu%n + 1])
     xsup(0:) => xsup
@@ -53,6 +42,35 @@ subroutine ${P}$panel_bmod(m, w, jcol, nseg, dense, tempv, segrep, repfnz, &
     xlusup(0:) => xlusup
     call c_f_pointer(stat%ops, ops, [NPHASES])
     ops(0:) => ops
+
+    call panel_bmod_core(m, w, jcol, nseg, dense, tempv, segrep, repfnz, &
+                         xsup, supno, lsub, xlsub, lusup, xlusup, ops)
+
+contains
+
+    !> Non-bind(C) worker so Fortran compilers (including LFortran) can apply
+    !> full Fortran non-aliasing (noalias) and TBAA to all array arguments.
+    subroutine panel_bmod_core(m, w, jcol, nseg, dense, tempv, segrep, repfnz, &
+                               xsup, supno, lsub, xlsub, lusup, xlusup, ops)
+        integer(c_int), intent(in) :: m, w, jcol, nseg
+        ${T}$, intent(inout) :: dense(0:*), tempv(0:*)
+        integer(c_int), intent(in) :: segrep(0:*), repfnz(0:*)
+        integer(c_int), intent(in) :: xsup(0:*), supno(0:*)
+        integer(int_t), intent(in) :: lsub(0:*), xlsub(0:*), xlusup(0:*)
+        ${T}$, intent(in) :: lusup(0:*)
+        real(c_float), intent(inout) :: ops(0:*)
+
+        integer(blasint) :: incx, incy, nsupr, nrow, segsze, block_nrow
+        ${T}$ :: alpha, beta, ukj, ukj1, ukj2
+        integer(c_int) :: k, ksub, fsupc, nsupc, krep
+        integer(int_t) :: luptr, luptr1, luptr2, lptr, krep_ind
+        integer(c_int) :: kfnz, irow, no_zeros, jj
+        integer(int_t) :: isub, isub1, i, col_off, tri_off, matvec_off
+        integer(c_int) :: ldaTmp, r_ind, r_hi, maxsuper, rowblk, colblk
+        ${T}$, parameter :: zero = 0.0_${K}$, one = 1.0_${K}$
+
+        incx = 1_blasint
+        incy = 1_blasint
 
     maxsuper = max(sp_ienv(3), sp_ienv(7))
     rowblk = sp_ienv(4)
@@ -152,11 +170,11 @@ subroutine ${P}$panel_bmod(m, w, jcol, nseg, dense, tempv, segrep, repfnz, &
                         if (nsupr < segsze) then
                             call superlu_abort_and_exit(c_string("failed to factorize matrix" // NL))
                         end if
-                        call ${P}$trsv("L", "N", "U", segsze, lusup(luptr:), &
+                        call ${P}$trsv("L", "N", "U", segsze, lusup(luptr), &
                                        nsupr, tempv(tri_off), incx)
                     else
                         call ${P}$lsolve(int(nsupr, c_int), int(segsze, c_int), &
-                                         lusup(luptr:), tempv(tri_off))
+                                         lusup(luptr), tempv(tri_off))
                     end if
                 end if
 
@@ -200,11 +218,11 @@ subroutine ${P}$panel_bmod(m, w, jcol, nseg, dense, tempv, segrep, repfnz, &
                         alpha = one
                         beta = zero
                         call ${P}$gemv("N", block_nrow, segsze, alpha, &
-                                       lusup(luptr1:), nsupr, tempv(tri_off), &
+                                       lusup(luptr1), nsupr, tempv(tri_off), &
                                        incx, beta, tempv(matvec_off), incy)
                     else
                         call ${P}$matvec(int(nsupr, c_int), int(block_nrow, c_int), &
-                                         int(segsze, c_int), lusup(luptr1:), &
+                                         int(segsze, c_int), lusup(luptr1), &
                                          tempv(tri_off), tempv(matvec_off))
                     end if
 
@@ -332,19 +350,19 @@ subroutine ${P}$panel_bmod(m, w, jcol, nseg, dense, tempv, segrep, repfnz, &
                         if (nsupr < segsze) then
                             call superlu_abort_and_exit(c_string("failed to factorize matrix" // NL))
                         end if
-                        call ${P}$trsv("L", "N", "U", segsze, lusup(luptr:), &
+                        call ${P}$trsv("L", "N", "U", segsze, lusup(luptr), &
                                        nsupr, tempv(0), incx)
                         luptr = luptr + segsze ! Dense matrix-vector
                         alpha = one
                         beta = zero
-                        call ${P}$gemv("N", nrow, segsze, alpha, lusup(luptr:), &
+                        call ${P}$gemv("N", nrow, segsze, alpha, lusup(luptr), &
                                        nsupr, tempv(0), incx, beta, tempv(segsze), incy)
                     else
                         call ${P}$lsolve(int(nsupr, c_int), int(segsze, c_int), &
-                                         lusup(luptr:), tempv(0))
+                                         lusup(luptr), tempv(0))
                         luptr = luptr + segsze ! Dense matrix-vector
                         call ${P}$matvec(int(nsupr, c_int), int(nrow, c_int), &
-                                         int(segsze, c_int), lusup(luptr:), &
+                                         int(segsze, c_int), lusup(luptr), &
                                          tempv(0), tempv(segsze))
                     end if
 
@@ -370,4 +388,5 @@ subroutine ${P}$panel_bmod(m, w, jcol, nseg, dense, tempv, segrep, repfnz, &
             end do
         end if
     end do
+    end subroutine panel_bmod_core
 end subroutine ${P}$panel_bmod
