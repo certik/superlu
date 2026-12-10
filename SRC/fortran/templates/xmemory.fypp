@@ -1,0 +1,875 @@
+#:if CMPLX
+#:stop "xmemory.fypp: TODO complex"
+#:endif
+#:if P == 's'
+#:set TNAME = 'float'
+#:elif P == 'd'
+#:set TNAME = 'double'
+#:endif
+!> Translation of SRC/${P}$memory.c (precision template; phase 1 instantiates d).
+!>
+!> Precision-dependent memory management routines:
+!>   ${P}$SetupSpace, ${P}$user_malloc, ${P}$user_free, ${P}$QuerySpace,
+!>   ilu_${P}$QuerySpace, ${P}$LUMemInit, ${P}$LUWorkInit, ${P}$SetRWork,
+!>   ${P}$LUWorkFree, ${P}$LUMemXpand, copy_mem_${TNAME}$, ${P}$expand,
+!>   ${P}$StackCompress, ${P}$allocateA, ${TNAME}$Malloc, ${TNAME}$Calloc,
+!>   ${P}$memory_usage.
+
+module ${P}$memory_priv
+    use iso_c_binding, only: c_ptr, c_null_ptr, c_intptr_t
+    implicit none
+    private
+
+    public :: ptr_add, ptr_diff, not_double_align, double_align
+
+contains
+
+    !> Return (void *)((char *)p + offset).
+    pure type(c_ptr) function ptr_add(p, offset)
+        type(c_ptr), intent(in) :: p
+        integer(c_intptr_t), intent(in) :: offset
+        integer(c_intptr_t) :: addr
+        addr = transfer(p, 0_c_intptr_t) + offset
+        ptr_add = transfer(addr, c_null_ptr)
+    end function ptr_add
+
+    !> Return (char *)p1 - (char *)p2.
+    pure integer(c_intptr_t) function ptr_diff(p1, p2)
+        type(c_ptr), intent(in) :: p1, p2
+        ptr_diff = transfer(p1, 0_c_intptr_t) - transfer(p2, 0_c_intptr_t)
+    end function ptr_diff
+
+    !> Return ((intptr_t)addr & 7) != 0.
+    pure logical function not_double_align(addr)
+        type(c_ptr), intent(in) :: addr
+        not_double_align = iand(transfer(addr, 0_c_intptr_t), 7_c_intptr_t) /= 0_c_intptr_t
+    end function not_double_align
+
+    !> Return (void *)(((intptr_t)addr + 7) & ~7L).
+    pure type(c_ptr) function double_align(addr)
+        type(c_ptr), intent(in) :: addr
+        integer(c_intptr_t) :: a
+        a = iand(transfer(addr, 0_c_intptr_t) + 7_c_intptr_t, not(7_c_intptr_t))
+        double_align = transfer(a, c_null_ptr)
+    end function double_align
+
+end module ${P}$memory_priv
+
+!> Setup the memory model to be used for factorization.
+!>   lwork = 0: use system malloc;
+!>   lwork > 0: use user-supplied work[] space.
+subroutine ${P}$SetupSpace(work, lwork, Glu) bind(C, name="${P}$SetupSpace")
+    use iso_c_binding, only: c_ptr
+    use superlu_kinds, only: int_t
+    use superlu_types, only: GlobalLU_t, SYSTEM, USER
+    implicit none
+    type(c_ptr), value :: work
+    integer(int_t), value :: lwork
+    type(GlobalLU_t) :: Glu
+
+    if (lwork == 0) then
+        Glu%MemModel = SYSTEM
+    else if (lwork > 0) then
+        Glu%MemModel = USER
+        Glu%stack%used = 0
+        Glu%stack%top1 = 0
+        Glu%stack%top2 = (lwork / 4) * 4 ! must be word addressable
+        Glu%stack%size = Glu%stack%top2
+        Glu%stack%array = work
+    end if
+end subroutine ${P}$SetupSpace
+
+!> Allocate bytes from the HEAD or TAIL of the user-supplied stack.
+type(c_ptr) function ${P}$user_malloc(bytes, which_end, Glu) &
+        bind(C, name="${P}$user_malloc")
+    use iso_c_binding, only: c_int, c_ptr, c_null_ptr, c_intptr_t
+    use superlu_kinds, only: int_t
+    use superlu_types, only: GlobalLU_t, HEAD
+    use ${P}$memory_priv, only: ptr_add
+    implicit none
+    integer(c_int), value :: bytes, which_end
+    type(GlobalLU_t) :: Glu
+    type(c_ptr) :: buf
+
+    if (int(bytes, int_t) + Glu%stack%used >= Glu%stack%size) then
+        ${P}$user_malloc = c_null_ptr
+        return
+    end if
+
+    if (which_end == HEAD) then
+        buf = ptr_add(Glu%stack%array, int(Glu%stack%top1, c_intptr_t))
+        Glu%stack%top1 = Glu%stack%top1 + bytes
+    else
+        Glu%stack%top2 = Glu%stack%top2 - bytes
+        buf = ptr_add(Glu%stack%array, int(Glu%stack%top2, c_intptr_t))
+    end if
+
+    Glu%stack%used = Glu%stack%used + bytes
+    ${P}$user_malloc = buf
+end function ${P}$user_malloc
+
+!> Free bytes from the HEAD or TAIL of the user-supplied stack.
+subroutine ${P}$user_free(bytes, which_end, Glu) bind(C, name="${P}$user_free")
+    use iso_c_binding, only: c_int
+    use superlu_types, only: GlobalLU_t, HEAD
+    implicit none
+    integer(c_int), value :: bytes, which_end
+    type(GlobalLU_t) :: Glu
+
+    if (which_end == HEAD) then
+        Glu%stack%top1 = Glu%stack%top1 - bytes
+    else
+        Glu%stack%top2 = Glu%stack%top2 + bytes
+    end if
+    Glu%stack%used = Glu%stack%used - bytes
+end subroutine ${P}$user_free
+
+!> Calculate memory usage for complete LU factorization.
+integer(c_int) function ${P}$QuerySpace(L, U, mem_usage) &
+        bind(C, name="${P}$QuerySpace")
+    use iso_c_binding, only: c_int, c_float, c_double, c_sizeof, c_f_pointer
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: SuperMatrix, SCformat, NCformat, mem_usage_t, &
+                             NO_MARKER
+    use superlu_api, only: sp_ienv
+    implicit none
+    type(SuperMatrix), intent(in) :: L, U
+    type(mem_usage_t), intent(out) :: mem_usage
+    type(SCformat), pointer :: Lstore
+    type(NCformat), pointer :: Ustore
+    integer(int_t), pointer :: nzval_colptr(:), rowind_colptr(:), colptr(:)
+    integer(c_int) :: n, iword, dword, panel_size
+
+    panel_size = sp_ienv(1_c_int)
+    call c_f_pointer(L%Store, Lstore)
+    call c_f_pointer(U%Store, Ustore)
+    n = int(L%ncol, c_int)
+    iword = int(c_sizeof(0_c_int), c_int)
+    dword = int(c_sizeof(0.0_${K}$), c_int)
+
+    call c_f_pointer(Lstore%nzval_colptr, nzval_colptr, [n + 1])
+    nzval_colptr(0:) => nzval_colptr
+    call c_f_pointer(Lstore%rowind_colptr, rowind_colptr, [n + 1])
+    rowind_colptr(0:) => rowind_colptr
+    call c_f_pointer(Ustore%colptr, colptr, [n + 1])
+    colptr(0:) => colptr
+
+    ! For LU factors
+    mem_usage%for_lu = real( &
+        (4.0_c_double * n + 3.0_c_double) * iword + &
+        real(nzval_colptr(n) * dword, c_double) + &
+        real(rowind_colptr(n) * iword, c_double), c_float)
+    mem_usage%for_lu = mem_usage%for_lu + real( &
+        (n + 1.0_c_double) * iword + &
+        real(colptr(n) * (dword + iword), c_double), c_float)
+
+    ! Working storage to support factorization
+    mem_usage%total_needed = mem_usage%for_lu + real( &
+        (2.0_c_double * panel_size + 4.0_c_double + NO_MARKER) * n * iword + &
+        (panel_size + 1.0_c_double) * n * dword, c_float)
+
+    ${P}$QuerySpace = 0
+end function ${P}$QuerySpace
+
+!> Calculate memory usage for incomplete LU (ILU) factorization.
+integer(c_int) function ilu_${P}$QuerySpace(L, U, mem_usage) &
+        bind(C, name="ilu_${P}$QuerySpace")
+    use iso_c_binding, only: c_int, c_float, c_sizeof, c_f_pointer
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: SuperMatrix, SCformat, NCformat, mem_usage_t, &
+                             NO_MARKER
+    use superlu_api, only: sp_ienv
+    implicit none
+    type(SuperMatrix), intent(in) :: L, U
+    type(mem_usage_t), intent(out) :: mem_usage
+    type(SCformat), pointer :: Lstore
+    type(NCformat), pointer :: Ustore
+    integer(int_t), pointer :: nzval_colptr(:), rowind_colptr(:), colptr(:)
+    integer(c_int) :: n, panel_size
+    real(c_float) :: iword, dword
+
+    panel_size = sp_ienv(1_c_int)
+    call c_f_pointer(L%Store, Lstore)
+    call c_f_pointer(U%Store, Ustore)
+    n = int(L%ncol, c_int)
+    iword = real(c_sizeof(0_c_int), c_float)
+    dword = real(c_sizeof(0.0_${K}$), c_float)
+
+    call c_f_pointer(Lstore%nzval_colptr, nzval_colptr, [n + 1])
+    nzval_colptr(0:) => nzval_colptr
+    call c_f_pointer(Lstore%rowind_colptr, rowind_colptr, [n + 1])
+    rowind_colptr(0:) => rowind_colptr
+    call c_f_pointer(Ustore%colptr, colptr, [n + 1])
+    colptr(0:) => colptr
+
+    ! For LU factors
+    mem_usage%for_lu = (4.0_c_float * n + 3.0_c_float) * iword + &
+                       real(nzval_colptr(n), c_float) * dword + &
+                       real(rowind_colptr(n), c_float) * iword
+    mem_usage%for_lu = mem_usage%for_lu + &
+                       (n + 1.0_c_float) * iword + &
+                       real(colptr(n), c_float) * (dword + iword)
+
+    ! Working storage to support factorization (ILU needs 5*n more integers)
+    mem_usage%total_needed = mem_usage%for_lu + &
+        (2.0_c_float * panel_size + 9.0_c_float + NO_MARKER) * n * iword + &
+        (panel_size + 1.0_c_float) * n * dword
+
+    ilu_${P}$QuerySpace = 0
+end function ilu_${P}$QuerySpace
+
+!> Allocate storage for the data structures common to all factor routines.
+!> If lwork = -1, return estimated space required plus n;
+!> otherwise return 0 on success, or allocated space + n on failure.
+integer(int_t) function ${P}$LUMemInit(fact, work, lwork, m, n, annz, &
+        panel_size, fill_ratio, L, U, Glu, iwork, dwork) &
+        bind(C, name="${P}$LUMemInit")
+    use iso_c_binding, only: c_int, c_double, c_ptr, c_size_t, c_sizeof, &
+                             c_associated, c_f_pointer, c_null_char
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: SuperMatrix, SCformat, NCformat, GlobalLU_t, &
+                             ExpHeader, NO_MEMTYPE, SamePattern_SameRowPerm, &
+                             SYSTEM, USER, HEAD, LUSUP, UCOL, LSUB, USUB, &
+                             NO_MARKER
+    use superlu_libc, only: slu_print, NL
+    use superlu_api, only: superlu_malloc, superlu_free, superlu_abort_and_exit, &
+                           int32Malloc, intMalloc, ${P}$SetupSpace, &
+                           ${P}$user_malloc, ${P}$user_free, ${P}$expand, &
+                           ${P}$memory_usage, ${P}$LUWorkInit
+    implicit none
+    integer(c_int), value :: fact
+    type(c_ptr), value :: work
+    integer(int_t), value :: lwork
+    integer(c_int), value :: m, n
+    integer(int_t), value :: annz
+    integer(c_int), value :: panel_size
+    real(c_double), value :: fill_ratio
+    type(SuperMatrix), intent(in) :: L, U
+    type(GlobalLU_t) :: Glu
+    type(c_ptr), intent(out) :: iwork, dwork
+
+    integer(c_int) :: info, iword, liword, dword
+    type(SCformat), pointer :: Lstore
+    type(NCformat), pointer :: Ustore
+    type(ExpHeader), pointer :: expanders(:)
+    type(c_ptr) :: p_xsup, p_supno, p_lsub, p_xlsub, p_lusup, p_xlusup, &
+                   p_ucol, p_usub, p_xusub
+    integer(int_t) :: nzlmax, nzumax, nzlumax, temp_space
+    type(ExpHeader) :: dummy_exp
+
+    iword  = int(c_sizeof(0_c_int), c_int)
+    liword = int(c_sizeof(0_int_t), c_int)
+    dword  = int(c_sizeof(0.0_${K}$), c_int)
+    Glu%n  = n
+    Glu%num_expansions = 0
+
+    Glu%expanders = superlu_malloc(int(NO_MEMTYPE, c_size_t) * c_sizeof(dummy_exp))
+    if (.not. c_associated(Glu%expanders)) then
+        call superlu_abort_and_exit( &
+            "SUPERLU_MALLOC fails for expanders" // NL // c_null_char)
+    end if
+
+    temp_space = int(2 * panel_size + 4 + NO_MARKER, int_t) * int(m, int_t) * &
+                 int(iword, int_t) + &
+                 int(panel_size + 1, int_t) * int(m, int_t) * int(dword, int_t)
+
+    if (fact /= SamePattern_SameRowPerm) then
+        ! Guess for L\U factors
+        nzlmax = int(fill_ratio * real(annz, c_double), int_t)
+        nzlumax = nzlmax
+        nzumax = nzlmax
+
+        if (lwork == -1) then
+            ${P}$LUMemInit = 2 * int(n + 1, int_t) * iword + &
+                             3 * int(n + 1, int_t) * liword + &
+                             temp_space + &
+                             (nzlmax + nzumax) * liword + &
+                             (nzlumax + nzumax) * dword + n
+            return
+        else
+            call ${P}$SetupSpace(work, lwork, Glu)
+        end if
+
+        ! Integer pointers for L\U factors
+        if (Glu%MemModel == SYSTEM) then
+            p_xsup   = int32Malloc(n + 1_c_int)
+            p_supno  = int32Malloc(n + 1_c_int)
+            p_xlsub  = intMalloc(int(n + 1, int_t))
+            p_xlusup = intMalloc(int(n + 1, int_t))
+            p_xusub  = intMalloc(int(n + 1, int_t))
+        else
+            p_xsup   = ${P}$user_malloc((n + 1_c_int) * iword, HEAD, Glu)
+            p_supno  = ${P}$user_malloc((n + 1_c_int) * iword, HEAD, Glu)
+            p_xlsub  = ${P}$user_malloc((n + 1_c_int) * liword, HEAD, Glu)
+            p_xlusup = ${P}$user_malloc((n + 1_c_int) * liword, HEAD, Glu)
+            p_xusub  = ${P}$user_malloc((n + 1_c_int) * liword, HEAD, Glu)
+        end if
+
+        p_lusup = ${P}$expand(nzlumax, LUSUP, 0_int_t, 0_c_int, Glu)
+        p_ucol  = ${P}$expand(nzumax,  UCOL,  0_int_t, 0_c_int, Glu)
+        p_lsub  = ${P}$expand(nzlmax,  LSUB,  0_int_t, 0_c_int, Glu)
+        p_usub  = ${P}$expand(nzumax,  USUB,  0_int_t, 1_c_int, Glu)
+
+        do while (.not. c_associated(p_lusup) .or. .not. c_associated(p_ucol) .or. &
+                  .not. c_associated(p_lsub) .or. .not. c_associated(p_usub))
+            if (Glu%MemModel == SYSTEM) then
+                call superlu_free(p_lusup)
+                call superlu_free(p_ucol)
+                call superlu_free(p_lsub)
+                call superlu_free(p_usub)
+            else
+                call ${P}$user_free(int((nzlumax + nzumax) * dword + &
+                                        (nzlmax + nzumax) * liword, c_int), &
+                                    HEAD, Glu)
+            end if
+            nzlumax = nzlumax / 2
+            nzumax  = nzumax / 2
+            nzlmax  = nzlmax / 2
+            if (nzlumax < annz) then
+                call slu_print("Not enough memory to perform factorization." // NL)
+                ${P}$LUMemInit = ${P}$memory_usage(nzlmax, nzumax, nzlumax, n) + n
+                return
+            end if
+            p_lusup = ${P}$expand(nzlumax, LUSUP, 0_int_t, 0_c_int, Glu)
+            p_ucol  = ${P}$expand(nzumax,  UCOL,  0_int_t, 0_c_int, Glu)
+            p_lsub  = ${P}$expand(nzlmax,  LSUB,  0_int_t, 0_c_int, Glu)
+            p_usub  = ${P}$expand(nzumax,  USUB,  0_int_t, 1_c_int, Glu)
+        end do
+    else
+        ! fact == SamePattern_SameRowPerm
+        call c_f_pointer(L%Store, Lstore)
+        call c_f_pointer(U%Store, Ustore)
+        p_xsup    = Lstore%sup_to_col
+        p_supno   = Lstore%col_to_sup
+        p_xlsub   = Lstore%rowind_colptr
+        p_xlusup  = Lstore%nzval_colptr
+        p_xusub   = Ustore%colptr
+        nzlmax    = Glu%nzlmax
+        nzumax    = Glu%nzumax
+        nzlumax   = Glu%nzlumax
+
+        if (lwork == -1) then
+            ${P}$LUMemInit = 2 * int(n + 1, int_t) * iword + &
+                             3 * int(n + 1, int_t) * liword + &
+                             temp_space + &
+                             (nzlmax + nzumax) * liword + &
+                             (nzlumax + nzumax) * dword + n
+            return
+        else if (lwork == 0) then
+            Glu%MemModel = SYSTEM
+        else
+            Glu%MemModel = USER
+            Glu%stack%top2 = (lwork / 4) * 4 ! must be word-addressable
+            Glu%stack%size = Glu%stack%top2
+        end if
+
+        call c_f_pointer(Glu%expanders, expanders, [NO_MEMTYPE])
+        expanders(0:) => expanders
+
+        p_lsub  = Lstore%rowind
+        p_lusup = Lstore%nzval
+        p_usub  = Ustore%rowind
+        p_ucol  = Ustore%nzval
+        expanders(LSUB)%mem   = p_lsub
+        expanders(LUSUP)%mem  = p_lusup
+        expanders(USUB)%mem   = p_usub
+        expanders(UCOL)%mem   = p_ucol
+        expanders(LSUB)%size  = nzlmax
+        expanders(LUSUP)%size = nzlumax
+        expanders(USUB)%size  = nzumax
+        expanders(UCOL)%size  = nzumax
+    end if
+
+    Glu%xsup    = p_xsup
+    Glu%supno   = p_supno
+    Glu%lsub    = p_lsub
+    Glu%xlsub   = p_xlsub
+    Glu%lusup   = p_lusup
+    Glu%xlusup  = p_xlusup
+    Glu%ucol    = p_ucol
+    Glu%usub    = p_usub
+    Glu%xusub   = p_xusub
+    Glu%nzlmax  = nzlmax
+    Glu%nzumax  = nzumax
+    Glu%nzlumax = nzlumax
+
+    info = ${P}$LUWorkInit(m, n, panel_size, iwork, dwork, Glu)
+    if (info /= 0) then
+        ${P}$LUMemInit = info + ${P}$memory_usage(nzlmax, nzumax, nzlumax, n) + n
+        return
+    end if
+
+    Glu%num_expansions = Glu%num_expansions + 1
+    ${P}$LUMemInit = 0
+end function ${P}$LUMemInit
+
+!> Allocate known working storage.
+!> Returns 0 on success, otherwise bytes allocated so far + n on failure.
+integer(c_int) function ${P}$LUWorkInit(m, n, panel_size, iworkptr, dworkptr, &
+        Glu) bind(C, name="${P}$LUWorkInit")
+    use iso_c_binding, only: c_int, c_ptr, c_size_t, c_sizeof, c_associated, &
+                             c_intptr_t, c_null_char
+    use superlu_kinds, only: ${K}$
+    use superlu_types, only: GlobalLU_t, NO_MARKER, SYSTEM, TAIL, num_tempv
+    use superlu_libc, only: libc_fputs, libc_stderr, NL
+    use superlu_api, only: sp_ienv, int32Calloc, superlu_malloc, ${P}$user_malloc
+    use ${P}$memory_priv, only: ptr_add, ptr_diff, not_double_align, double_align
+    implicit none
+    integer(c_int), value :: m, n, panel_size
+    type(c_ptr) :: iworkptr, dworkptr
+    type(GlobalLU_t) :: Glu
+    integer(c_int) :: isize, dsize, extra, maxsuper, rowblk, iword, dword, ierr
+    type(c_ptr) :: old_ptr
+
+    maxsuper = max(sp_ienv(3_c_int), sp_ienv(7_c_int))
+    rowblk   = sp_ienv(4_c_int)
+    iword    = int(c_sizeof(0_c_int), c_int)
+    dword    = int(c_sizeof(0.0_${K}$), c_int)
+
+    isize = ((2 * panel_size + 2 + NO_MARKER) * m) * iword
+    dsize = (m * panel_size + num_tempv(m, panel_size, maxsuper, rowblk)) * dword
+
+    if (Glu%MemModel == SYSTEM) then
+        iworkptr = int32Calloc(isize / iword)
+    else
+        iworkptr = ${P}$user_malloc(isize, TAIL, Glu)
+    end if
+    if (.not. c_associated(iworkptr)) then
+        ierr = libc_fputs("${P}$LUWorkInit: malloc fails for local iworkptr[]" // &
+                          NL // c_null_char, libc_stderr)
+        ${P}$LUWorkInit = isize + n
+        return
+    end if
+
+    if (Glu%MemModel == SYSTEM) then
+        dworkptr = superlu_malloc(int(dsize, c_size_t))
+    else
+        dworkptr = ${P}$user_malloc(dsize, TAIL, Glu)
+        if (not_double_align(dworkptr)) then
+            old_ptr = dworkptr
+            dworkptr = double_align(dworkptr)
+            dworkptr = ptr_add(dworkptr, -int(dword, c_intptr_t))
+            extra = int(ptr_diff(old_ptr, dworkptr), c_int)
+            Glu%stack%top2 = Glu%stack%top2 - extra
+            Glu%stack%used = Glu%stack%used + extra
+        end if
+    end if
+    if (.not. c_associated(dworkptr)) then
+        ierr = libc_fputs("malloc fails for local dworkptr[]." // c_null_char, &
+                          libc_stderr)
+        ${P}$LUWorkInit = isize + dsize + n
+        return
+    end if
+
+    ${P}$LUWorkInit = 0
+end function ${P}$LUWorkInit
+
+!> Set up pointers for real working arrays.
+subroutine ${P}$SetRWork(m, panel_size, dworkptr, dense, tempv) &
+        bind(C, name="${P}$SetRWork")
+    use iso_c_binding, only: c_int, c_ptr, c_loc
+    use superlu_kinds, only: ${K}$
+    use superlu_types, only: num_tempv
+    use superlu_api, only: sp_ienv, ${P}$fill
+    implicit none
+    integer(c_int), value :: m, panel_size
+    ${T}$, target :: dworkptr(0:*)
+    type(c_ptr), intent(out) :: dense, tempv
+    ${T}$, parameter :: zero = 0.0_${K}$
+    integer(c_int) :: maxsuper, rowblk
+
+    maxsuper = max(sp_ienv(3_c_int), sp_ienv(7_c_int))
+    rowblk   = sp_ienv(4_c_int)
+    dense = c_loc(dworkptr(0))
+    tempv = c_loc(dworkptr(panel_size * m))
+    call ${P}$fill(dworkptr(0), m * panel_size, zero)
+    call ${P}$fill(dworkptr(panel_size * m), &
+                   num_tempv(m, panel_size, maxsuper, rowblk), zero)
+end subroutine ${P}$SetRWork
+
+!> Free the working storage used by factor routines.
+subroutine ${P}$LUWorkFree(iwork, dwork, Glu) bind(C, name="${P}$LUWorkFree")
+    use iso_c_binding, only: c_int, c_loc, c_null_ptr
+    use superlu_kinds, only: ${K}$
+    use superlu_types, only: GlobalLU_t, SYSTEM
+    use superlu_api, only: superlu_free
+    implicit none
+    integer(c_int), target :: iwork(*)
+    ${T}$, target :: dwork(*)
+    type(GlobalLU_t) :: Glu
+
+    if (Glu%MemModel == SYSTEM) then
+        call superlu_free(c_loc(iwork(1)))
+        call superlu_free(c_loc(dwork(1)))
+    else
+        Glu%stack%used = Glu%stack%used - (Glu%stack%size - Glu%stack%top2)
+        Glu%stack%top2 = Glu%stack%size
+    end if
+
+    call superlu_free(Glu%expanders)
+    Glu%expanders = c_null_ptr
+end subroutine ${P}$LUWorkFree
+
+!> Expand the data structures for L and U during factorization.
+!> Returns 0 on success, > 0 (bytes allocated + n) when out of space.
+integer(int_t) function ${P}$LUMemXpand(jcol, next, mem_type, maxlen, Glu) &
+        bind(C, name="${P}$LUMemXpand")
+    use iso_c_binding, only: c_int, c_ptr, c_associated, c_null_char
+    use superlu_kinds, only: int_t
+    use superlu_types, only: GlobalLU_t, LUSUP, UCOL, LSUB, USUB
+    use superlu_libc, only: libc_fputs, libc_stderr, NL
+    use superlu_fmt, only: fmt_d
+    use superlu_api, only: ${P}$expand, ${P}$memory_usage
+    implicit none
+    integer(c_int), value :: jcol
+    integer(int_t), value :: next
+    integer(c_int), value :: mem_type
+    integer(int_t), intent(inout) :: maxlen
+    type(GlobalLU_t) :: Glu
+    type(c_ptr) :: new_mem
+    integer(int_t) :: nzlmax, nzumax, nzlumax
+    integer(c_int) :: ierr
+
+    if (mem_type == USUB) then
+        new_mem = ${P}$expand(maxlen, mem_type, next, 1_c_int, Glu)
+    else
+        new_mem = ${P}$expand(maxlen, mem_type, next, 0_c_int, Glu)
+    end if
+
+    if (.not. c_associated(new_mem)) then
+        nzlmax  = Glu%nzlmax
+        nzumax  = Glu%nzumax
+        nzlumax = Glu%nzlumax
+        ierr = libc_fputs("Can't expand MemType " // fmt_d(mem_type) // &
+                          ": jcol " // fmt_d(jcol) // NL // c_null_char, &
+                          libc_stderr)
+        ${P}$LUMemXpand = ${P}$memory_usage(nzlmax, nzumax, nzlumax, Glu%n) + Glu%n
+        return
+    end if
+
+    select case (mem_type)
+    case (LUSUP)
+        Glu%lusup   = new_mem
+        Glu%nzlumax = maxlen
+    case (UCOL)
+        Glu%ucol    = new_mem
+        Glu%nzumax  = maxlen
+    case (LSUB)
+        Glu%lsub    = new_mem
+        Glu%nzlmax  = maxlen
+    case (USUB)
+        Glu%usub    = new_mem
+        Glu%nzumax  = maxlen
+    end select
+
+    ${P}$LUMemXpand = 0
+end function ${P}$LUMemXpand
+
+!> Deprecated: copy howmany ${TNAME}$ elements from old to new.
+subroutine copy_mem_${TNAME}$(howmany, old, new) &
+        bind(C, name="copy_mem_${TNAME}$")
+    use iso_c_binding, only: c_ptr, c_f_pointer
+    use superlu_kinds, only: int_t, ${K}$
+    implicit none
+    integer(int_t), value :: howmany
+    type(c_ptr), value :: old, new
+    ${T}$, pointer :: dold(:), dnew(:)
+    integer(int_t) :: i
+
+    if (howmany <= 0) return
+    call c_f_pointer(old, dold, [howmany])
+    call c_f_pointer(new, dnew, [howmany])
+    do i = 1, howmany
+        dnew(i) = dold(i)
+    end do
+end subroutine copy_mem_${TNAME}$
+
+!> Expand the existing storage to accommodate more fill-ins.
+type(c_ptr) function ${P}$expand(prev_len, type, len_to_copy, keep_prev, Glu) &
+        bind(C, name="${P}$expand")
+    use iso_c_binding, only: c_int, c_float, c_ptr, c_size_t, c_sizeof, &
+                             c_null_ptr, c_associated, c_f_pointer, c_intptr_t
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: GlobalLU_t, ExpHeader, NO_MEMTYPE, SYSTEM, HEAD, &
+                             LUSUP, UCOL, LSUB, USUB
+    use superlu_libc, only: libc_memmove
+    use superlu_api, only: superlu_malloc, superlu_free, ${P}$user_malloc
+    use ${P}$memory_priv, only: ptr_add, ptr_diff, not_double_align, double_align
+    implicit none
+    integer(int_t) :: prev_len
+    integer(c_int), value :: type
+    integer(int_t), value :: len_to_copy
+    integer(c_int), value :: keep_prev
+    type(GlobalLU_t) :: Glu
+
+    real(c_float), parameter :: EXPAND = 1.5_c_float
+    real(c_float) :: alpha
+    type(c_ptr) :: new_mem, old_mem, dummy_ptr
+    integer(int_t) :: new_len, bytes_to_copy
+    integer(c_int) :: tries, lword, extra
+    type(ExpHeader), pointer :: expanders(:)
+
+    call c_f_pointer(Glu%expanders, expanders, [NO_MEMTYPE])
+    expanders(0:) => expanders
+
+    alpha = EXPAND
+
+    if (Glu%num_expansions == 0 .or. keep_prev /= 0) then
+        ! First time allocate requested
+        new_len = prev_len
+    else
+        new_len = int(alpha * real(prev_len, c_float), int_t)
+    end if
+
+    if (type == LSUB .or. type == USUB) then
+        lword = int(c_sizeof(0_int_t), c_int)
+    else
+        lword = int(c_sizeof(0.0_${K}$), c_int)
+    end if
+
+    if (Glu%MemModel == SYSTEM) then
+        new_mem = superlu_malloc(int(new_len, c_size_t) * int(lword, c_size_t))
+        if (Glu%num_expansions /= 0) then
+            tries = 0
+            if (keep_prev /= 0) then
+                if (.not. c_associated(new_mem)) then
+                    ${P}$expand = c_null_ptr
+                    return
+                end if
+            else
+                do while (.not. c_associated(new_mem))
+                    tries = tries + 1
+                    if (tries > 10) then
+                        ${P}$expand = c_null_ptr
+                        return
+                    end if
+                    alpha = (alpha + 1.0_c_float) / 2.0_c_float
+                    new_len = int(alpha * real(prev_len, c_float), int_t)
+                    new_mem = superlu_malloc(int(new_len, c_size_t) * int(lword, c_size_t))
+                end do
+            end if
+            if (type == LSUB .or. type == USUB) then
+                dummy_ptr = libc_memmove(new_mem, expanders(type)%mem, &
+                                         int(len_to_copy, c_size_t) * c_sizeof(0_int_t))
+            else
+                dummy_ptr = libc_memmove(new_mem, expanders(type)%mem, &
+                                         int(len_to_copy, c_size_t) * c_sizeof(0.0_${K}$))
+            end if
+            call superlu_free(expanders(type)%mem)
+        end if
+        expanders(type)%mem = new_mem
+    else
+        ! MemModel == USER
+        if (Glu%num_expansions == 0) then
+            ! First time initialization
+            new_mem = ${P}$user_malloc(int(new_len * lword, c_int), HEAD, Glu)
+            if (not_double_align(new_mem) .and. &
+                (type == LUSUP .or. type == UCOL)) then
+                old_mem = new_mem
+                new_mem = double_align(new_mem)
+                extra = int(ptr_diff(new_mem, old_mem), c_int)
+                Glu%stack%top1 = Glu%stack%top1 + extra
+                Glu%stack%used = Glu%stack%used + extra
+            end if
+            expanders(type)%mem = new_mem
+        else
+            ! CASE: num_expansions != 0
+            tries = 0
+            extra = int((new_len - prev_len) * lword, c_int)
+            if (keep_prev /= 0) then
+                if (int(extra, int_t) + Glu%stack%used >= Glu%stack%size) then
+                    ${P}$expand = c_null_ptr
+                    return
+                end if
+            else
+                do while (int(extra, int_t) + Glu%stack%used >= Glu%stack%size)
+                    tries = tries + 1
+                    if (tries > 10) then
+                        ${P}$expand = c_null_ptr
+                        return
+                    end if
+                    alpha = (alpha + 1.0_c_float) / 2.0_c_float
+                    new_len = int(alpha * real(prev_len, c_float), int_t)
+                    extra = int((new_len - prev_len) * lword, c_int)
+                end do
+            end if
+
+            ! Move content after current MemType: [ LUSUP || UCOL || LSUB || USUB ]
+            if (type /= USUB) then
+                new_mem = ptr_add(expanders(type + 1)%mem, int(extra, c_intptr_t))
+                bytes_to_copy = int(ptr_diff( &
+                    ptr_add(Glu%stack%array, int(Glu%stack%top1, c_intptr_t)), &
+                    expanders(type + 1)%mem), int_t)
+                dummy_ptr = libc_memmove(new_mem, expanders(type + 1)%mem, &
+                                         int(bytes_to_copy, c_size_t))
+
+                if (type < USUB) then
+                    expanders(USUB)%mem = ptr_add(expanders(USUB)%mem, &
+                                                  int(extra, c_intptr_t))
+                    Glu%usub = expanders(USUB)%mem
+                end if
+                if (type < LSUB) then
+                    expanders(LSUB)%mem = ptr_add(expanders(LSUB)%mem, &
+                                                  int(extra, c_intptr_t))
+                    Glu%lsub = expanders(LSUB)%mem
+                end if
+                if (type < UCOL) then
+                    expanders(UCOL)%mem = ptr_add(expanders(UCOL)%mem, &
+                                                  int(extra, c_intptr_t))
+                    Glu%ucol = expanders(UCOL)%mem
+                end if
+                Glu%stack%top1 = Glu%stack%top1 + extra
+                Glu%stack%used = Glu%stack%used + extra
+                if (type == UCOL) then
+                    Glu%stack%top1 = Glu%stack%top1 + extra ! Add same amount for USUB
+                    Glu%stack%used = Glu%stack%used + extra
+                end if
+            end if
+        end if
+    end if
+
+    expanders(type)%size = new_len
+    prev_len = new_len
+    if (Glu%num_expansions /= 0) Glu%num_expansions = Glu%num_expansions + 1
+
+    ${P}$expand = expanders(type)%mem
+end function ${P}$expand
+
+!> Compress the work[] array to remove fragmentation.
+subroutine ${P}$StackCompress(Glu) bind(C, name="${P}$StackCompress")
+    use iso_c_binding, only: c_int, c_ptr, c_size_t, c_sizeof, c_f_pointer, &
+                             c_intptr_t
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: GlobalLU_t
+    use superlu_libc, only: libc_memmove
+    use ${P}$memory_priv, only: ptr_add, ptr_diff
+    implicit none
+    type(GlobalLU_t) :: Glu
+    integer(c_int) :: liword, dword, ndim
+    type(c_ptr) :: last, ifrom, ito, dfrom, dto, ucol, lusup, lsub, usub, dummy_ptr
+    integer(int_t), pointer :: xlsub(:), xusub(:), xlusup(:)
+    integer(int_t) :: fragment
+
+    liword = int(c_sizeof(0_int_t), c_int)
+    dword  = int(c_sizeof(0.0_${K}$), c_int)
+    ndim   = Glu%n
+
+    call c_f_pointer(Glu%xlsub, xlsub, [ndim + 1])
+    xlsub(0:) => xlsub
+    call c_f_pointer(Glu%xusub, xusub, [ndim + 1])
+    xusub(0:) => xusub
+    call c_f_pointer(Glu%xlusup, xlusup, [ndim + 1])
+    xlusup(0:) => xlusup
+
+    lsub  = Glu%lsub
+    usub  = Glu%usub
+    ucol  = Glu%ucol
+    lusup = Glu%lusup
+
+    dfrom = ucol
+    dto = ptr_add(lusup, int(xlusup(ndim) * dword, c_intptr_t))
+    dummy_ptr = libc_memmove(dto, dfrom, int(xusub(ndim), c_size_t) * c_sizeof(0.0_${K}$))
+    ucol = dto
+
+    ifrom = lsub
+    ito = ptr_add(ucol, int(xusub(ndim) * dword, c_intptr_t))
+    dummy_ptr = libc_memmove(ito, ifrom, int(xlsub(ndim), c_size_t) * c_sizeof(0_int_t))
+    lsub = ito
+
+    ifrom = usub
+    ito = ptr_add(lsub, int(xlsub(ndim) * liword, c_intptr_t))
+    dummy_ptr = libc_memmove(ito, ifrom, int(xusub(ndim), c_size_t) * c_sizeof(0_int_t))
+    usub = ito
+
+    last = ptr_add(usub, int(xusub(ndim) * liword, c_intptr_t))
+    fragment = int(ptr_diff( &
+        ptr_add(Glu%stack%array, int(Glu%stack%top1, c_intptr_t)), last), int_t)
+    Glu%stack%used = Glu%stack%used - fragment
+    Glu%stack%top1 = Glu%stack%top1 - fragment
+
+    Glu%ucol = ucol
+    Glu%lsub = lsub
+    Glu%usub = usub
+end subroutine ${P}$StackCompress
+
+!> Allocate storage for original matrix A.
+subroutine ${P}$allocateA(n, nnz, a, asub, xa) bind(C, name="${P}$allocateA")
+    use iso_c_binding, only: c_int, c_ptr, c_size_t
+    use superlu_kinds, only: int_t
+    use superlu_api, only: ${TNAME}$Malloc, intMalloc
+    implicit none
+    integer(c_int), value :: n
+    integer(int_t), value :: nnz
+    type(c_ptr), intent(out) :: a, asub, xa
+
+    a    = ${TNAME}$Malloc(int(nnz, c_size_t))
+    asub = intMalloc(nnz)
+    xa   = intMalloc(int(n + 1, int_t))
+end subroutine ${P}$allocateA
+
+!> Allocate n ${TNAME}$ values via superlu_malloc.
+type(c_ptr) function ${TNAME}$Malloc(n) bind(C, name="${TNAME}$Malloc")
+    use iso_c_binding, only: c_ptr, c_size_t, c_sizeof, c_associated, c_null_char
+    use superlu_kinds, only: ${K}$
+    use superlu_libc, only: NL
+    use superlu_api, only: superlu_malloc, superlu_abort_and_exit
+    implicit none
+    integer(c_size_t), value :: n
+    type(c_ptr) :: buf
+
+    buf = superlu_malloc(n * c_sizeof(0.0_${K}$))
+    if (.not. c_associated(buf)) then
+        call superlu_abort_and_exit( &
+            "SUPERLU_MALLOC failed for buf in ${TNAME}$Malloc()" // NL // NL // &
+            c_null_char)
+    end if
+    ${TNAME}$Malloc = buf
+end function ${TNAME}$Malloc
+
+!> Allocate and zero-initialize n ${TNAME}$ values.
+type(c_ptr) function ${TNAME}$Calloc(n) bind(C, name="${TNAME}$Calloc")
+    use iso_c_binding, only: c_ptr, c_size_t, c_sizeof, c_associated, &
+                             c_f_pointer, c_null_char
+    use superlu_kinds, only: ${K}$
+    use superlu_libc, only: NL
+    use superlu_api, only: superlu_malloc, superlu_abort_and_exit
+    implicit none
+    integer(c_size_t), value :: n
+    type(c_ptr) :: buf
+    ${T}$, pointer :: p(:)
+    integer(c_size_t) :: i
+    ${T}$, parameter :: zero = 0.0_${K}$
+
+    buf = superlu_malloc(n * c_sizeof(0.0_${K}$))
+    if (.not. c_associated(buf)) then
+        call superlu_abort_and_exit( &
+            "SUPERLU_MALLOC failed for buf in ${TNAME}$Calloc()" // NL // NL // &
+            c_null_char)
+    end if
+    if (n > 0) then
+        call c_f_pointer(buf, p, [n])
+        do i = 1, n
+            p(i) = zero
+        end do
+    end if
+    ${TNAME}$Calloc = buf
+end function ${TNAME}$Calloc
+
+!> Compute memory usage in bytes for L and U data structures.
+integer(int_t) function ${P}$memory_usage(nzlmax, nzumax, nzlumax, n) &
+        bind(C, name="${P}$memory_usage")
+    use iso_c_binding, only: c_int, c_sizeof
+    use superlu_kinds, only: int_t, ${K}$
+    implicit none
+    integer(int_t), value :: nzlmax, nzumax, nzlumax
+    integer(c_int), value :: n
+    integer(c_int) :: iword, liword, dword
+
+    iword  = int(c_sizeof(0_c_int), c_int)
+    liword = int(c_sizeof(0_int_t), c_int)
+    dword  = int(c_sizeof(0.0_${K}$), c_int)
+
+    ${P}$memory_usage = 10_int_t * n * iword + &
+                        nzlmax * liword + nzumax * (liword + dword) + &
+                        nzlumax * dword
+end function ${P}$memory_usage

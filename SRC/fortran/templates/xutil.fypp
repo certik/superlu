@@ -1,0 +1,745 @@
+#:if CMPLX
+#:stop "xutil.fypp: TODO complex"
+#:endif
+#:if P == 's'
+#:set TNAME = 'float'
+#:elif P == 'd'
+#:set TNAME = 'double'
+#:endif
+!> Translation of SRC/${P}$util.c (precision template; phase 1 instantiates d).
+!>
+!> Matrix creation, copy, conversion, diagnostic print, RHS/solution helpers,
+!> and performance reporting routines.
+
+!> Create a compressed-column SuperMatrix.
+subroutine ${P}$Create_CompCol_Matrix(A, m, n, nnz, nzval, rowind, colptr, &
+        stype, dtype, mtype) bind(C, name="${P}$Create_CompCol_Matrix")
+    use iso_c_binding, only: c_int, c_loc, c_sizeof, c_associated, &
+                             c_f_pointer, c_null_char
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: SuperMatrix, NCformat
+    use superlu_libc, only: NL
+    use superlu_api, only: superlu_malloc, superlu_abort_and_exit
+    implicit none
+    type(SuperMatrix), intent(out) :: A
+    integer(c_int), value :: m, n
+    integer(int_t), value :: nnz
+    ${T}$, target :: nzval(*)
+    integer(int_t), target :: rowind(*), colptr(*)
+    integer(c_int), value :: stype, dtype, mtype
+    type(NCformat), pointer :: Astore
+    type(NCformat) :: dummy_nc
+
+    A%Stype = stype
+    A%Dtype = dtype
+    A%Mtype = mtype
+    A%nrow  = m
+    A%ncol  = n
+    A%Store = superlu_malloc(c_sizeof(dummy_nc))
+    if (.not. c_associated(A%Store)) then
+        call superlu_abort_and_exit( &
+            "SUPERLU_MALLOC fails for A->Store" // NL // c_null_char)
+    end if
+    call c_f_pointer(A%Store, Astore)
+    Astore%nnz    = nnz
+    Astore%nzval  = c_loc(nzval(1))
+    Astore%rowind = c_loc(rowind(1))
+    Astore%colptr = c_loc(colptr(1))
+end subroutine ${P}$Create_CompCol_Matrix
+
+!> Create a compressed-row SuperMatrix.
+subroutine ${P}$Create_CompRow_Matrix(A, m, n, nnz, nzval, colind, rowptr, &
+        stype, dtype, mtype) bind(C, name="${P}$Create_CompRow_Matrix")
+    use iso_c_binding, only: c_int, c_loc, c_sizeof, c_associated, &
+                             c_f_pointer, c_null_char
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: SuperMatrix, NRformat
+    use superlu_libc, only: NL
+    use superlu_api, only: superlu_malloc, superlu_abort_and_exit
+    implicit none
+    type(SuperMatrix), intent(out) :: A
+    integer(c_int), value :: m, n
+    integer(int_t), value :: nnz
+    ${T}$, target :: nzval(*)
+    integer(int_t), target :: colind(*), rowptr(*)
+    integer(c_int), value :: stype, dtype, mtype
+    type(NRformat), pointer :: Astore
+    type(NRformat) :: dummy_nr
+
+    A%Stype = stype
+    A%Dtype = dtype
+    A%Mtype = mtype
+    A%nrow  = m
+    A%ncol  = n
+    A%Store = superlu_malloc(c_sizeof(dummy_nr))
+    if (.not. c_associated(A%Store)) then
+        call superlu_abort_and_exit( &
+            "SUPERLU_MALLOC fails for A->Store" // NL // c_null_char)
+    end if
+    call c_f_pointer(A%Store, Astore)
+    Astore%nnz    = nnz
+    Astore%nzval  = c_loc(nzval(1))
+    Astore%colind = c_loc(colind(1))
+    Astore%rowptr = c_loc(rowptr(1))
+end subroutine ${P}$Create_CompRow_Matrix
+
+!> Copy compressed-column matrix A into matrix B.
+subroutine ${P}$Copy_CompCol_Matrix(A, B) bind(C, name="${P}$Copy_CompCol_Matrix")
+    use iso_c_binding, only: c_int, c_f_pointer
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: SuperMatrix, NCformat
+    implicit none
+    type(SuperMatrix), intent(in) :: A
+    type(SuperMatrix), intent(inout) :: B
+    type(NCformat), pointer :: Astore, Bstore
+    ${T}$, pointer :: Anzval(:), Bnzval(:)
+    integer(int_t), pointer :: Arowind(:), Browind(:), Acolptr(:), Bcolptr(:)
+    integer(c_int) :: ncol, nnz, i
+
+    B%Stype = A%Stype
+    B%Dtype = A%Dtype
+    B%Mtype = A%Mtype
+    B%nrow  = A%nrow
+    ncol    = int(A%ncol, c_int)
+    B%ncol  = ncol
+    call c_f_pointer(A%Store, Astore)
+    call c_f_pointer(B%Store, Bstore)
+    nnz = int(Astore%nnz, c_int)
+    Bstore%nnz = nnz
+
+    if (nnz > 0) then
+        call c_f_pointer(Astore%nzval, Anzval, [nnz])
+        Anzval(0:) => Anzval
+        call c_f_pointer(Bstore%nzval, Bnzval, [nnz])
+        Bnzval(0:) => Bnzval
+        call c_f_pointer(Astore%rowind, Arowind, [nnz])
+        Arowind(0:) => Arowind
+        call c_f_pointer(Bstore%rowind, Browind, [nnz])
+        Browind(0:) => Browind
+        do i = 0, nnz - 1
+            Bnzval(i) = Anzval(i)
+        end do
+        do i = 0, nnz - 1
+            Browind(i) = Arowind(i)
+        end do
+    end if
+    call c_f_pointer(Astore%colptr, Acolptr, [ncol + 1])
+    Acolptr(0:) => Acolptr
+    call c_f_pointer(Bstore%colptr, Bcolptr, [ncol + 1])
+    Bcolptr(0:) => Bcolptr
+    do i = 0, ncol
+        Bcolptr(i) = Acolptr(i)
+    end do
+end subroutine ${P}$Copy_CompCol_Matrix
+
+!> Create a dense SuperMatrix.
+subroutine ${P}$Create_Dense_Matrix(X, m, n, x_, ldx, stype, dtype, mtype) &
+        bind(C, name="${P}$Create_Dense_Matrix")
+    use iso_c_binding, only: c_int, c_loc, c_sizeof, c_associated, &
+                             c_f_pointer, c_null_char
+    use superlu_kinds, only: ${K}$
+    use superlu_types, only: SuperMatrix, DNformat
+    use superlu_libc, only: NL
+    use superlu_api, only: superlu_malloc, superlu_abort_and_exit
+    implicit none
+    type(SuperMatrix), intent(out) :: X
+    integer(c_int), value :: m, n, ldx, stype, dtype, mtype
+    ${T}$, target :: x_(*)
+    type(DNformat), pointer :: Xstore
+    type(DNformat) :: dummy_dn
+
+    X%Stype = stype
+    X%Dtype = dtype
+    X%Mtype = mtype
+    X%nrow  = m
+    X%ncol  = n
+    X%Store = superlu_malloc(c_sizeof(dummy_dn))
+    if (.not. c_associated(X%Store)) then
+        call superlu_abort_and_exit( &
+            "SUPERLU_MALLOC fails for X->Store" // NL // c_null_char)
+    end if
+    call c_f_pointer(X%Store, Xstore)
+    Xstore%lda   = ldx
+    Xstore%nzval = c_loc(x_(1))
+end subroutine ${P}$Create_Dense_Matrix
+
+!> Copy a two-dimensional dense matrix X to another matrix Y.
+subroutine ${P}$Copy_Dense_Matrix(M, N, X, ldx, Y, ldy) &
+        bind(C, name="${P}$Copy_Dense_Matrix")
+    use iso_c_binding, only: c_int
+    use superlu_kinds, only: ${K}$
+    implicit none
+    integer(c_int), value :: M, N, ldx, ldy
+    ${T}$, intent(in) :: X(0:*)
+    ${T}$, intent(out) :: Y(0:*)
+    integer(c_int) :: i, j
+
+    do j = 0, N - 1
+        do i = 0, M - 1
+            Y(i + j * ldy) = X(i + j * ldx)
+        end do
+    end do
+end subroutine ${P}$Copy_Dense_Matrix
+
+!> Create a supernode SuperMatrix.
+subroutine ${P}$Create_SuperNode_Matrix(L, m, n, nnz, nzval, nzval_colptr, &
+        rowind, rowind_colptr, col_to_sup, sup_to_col, stype, dtype, mtype) &
+        bind(C, name="${P}$Create_SuperNode_Matrix")
+    use iso_c_binding, only: c_int, c_loc, c_sizeof, c_associated, &
+                             c_f_pointer, c_null_char
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: SuperMatrix, SCformat
+    use superlu_libc, only: NL
+    use superlu_api, only: superlu_malloc, superlu_abort_and_exit
+    implicit none
+    type(SuperMatrix), intent(out) :: L
+    integer(c_int), value :: m, n
+    integer(int_t), value :: nnz
+    ${T}$, target :: nzval(0:*)
+    integer(int_t), target :: nzval_colptr(0:*), rowind(0:*), rowind_colptr(0:*)
+    integer(c_int), target :: col_to_sup(0:*), sup_to_col(0:*)
+    integer(c_int), value :: stype, dtype, mtype
+    type(SCformat), pointer :: Lstore
+    type(SCformat) :: dummy_sc
+
+    L%Stype = stype
+    L%Dtype = dtype
+    L%Mtype = mtype
+    L%nrow  = m
+    L%ncol  = n
+    L%Store = superlu_malloc(c_sizeof(dummy_sc))
+    if (.not. c_associated(L%Store)) then
+        call superlu_abort_and_exit( &
+            "SUPERLU_MALLOC fails for L->Store" // NL // c_null_char)
+    end if
+    call c_f_pointer(L%Store, Lstore)
+    Lstore%nnz           = nnz
+    Lstore%nsuper        = col_to_sup(n)
+    Lstore%nzval         = c_loc(nzval(0))
+    Lstore%nzval_colptr  = c_loc(nzval_colptr(0))
+    Lstore%rowind        = c_loc(rowind(0))
+    Lstore%rowind_colptr = c_loc(rowind_colptr(0))
+    Lstore%col_to_sup    = c_loc(col_to_sup(0))
+    Lstore%sup_to_col    = c_loc(sup_to_col(0))
+end subroutine ${P}$Create_SuperNode_Matrix
+
+!> Convert a row compressed storage into a column compressed storage.
+subroutine ${P}$CompRow_to_CompCol(m, n, nnz, a, colind, rowptr, &
+        at, rowind, colptr) bind(C, name="${P}$CompRow_to_CompCol")
+    use iso_c_binding, only: c_int, c_ptr, c_size_t, c_f_pointer
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_api, only: ${TNAME}$Malloc, intMalloc, intCalloc, superlu_free
+    implicit none
+    integer(c_int), value :: m, n
+    integer(int_t), value :: nnz
+    ${T}$, intent(in) :: a(0:*)
+    integer(int_t), intent(in) :: colind(0:*), rowptr(0:*)
+    type(c_ptr), intent(out) :: at, rowind, colptr
+
+    type(c_ptr) :: marker_ptr
+    ${T}$, pointer :: at_f(:)
+    integer(int_t), pointer :: rowind_f(:), colptr_f(:), marker(:)
+    integer(c_int) :: i, j, col, relpos
+
+    ! Allocate storage for another copy of the matrix.
+    at         = ${TNAME}$Malloc(int(nnz, c_size_t))
+    rowind     = intMalloc(nnz)
+    colptr     = intMalloc(int(n + 1, int_t))
+    marker_ptr = intCalloc(int(n, int_t))
+
+    call c_f_pointer(colptr, colptr_f, [n + 1])
+    colptr_f(0:) => colptr_f
+    if (n > 0) then
+        call c_f_pointer(marker_ptr, marker, [n])
+        marker(0:) => marker
+    end if
+    if (nnz > 0) then
+        call c_f_pointer(at, at_f, [nnz])
+        at_f(0:) => at_f
+        call c_f_pointer(rowind, rowind_f, [nnz])
+        rowind_f(0:) => rowind_f
+    end if
+
+    ! Get counts of each column of A, and set up column pointers
+    do i = 0, m - 1
+        do j = int(rowptr(i), c_int), int(rowptr(i + 1), c_int) - 1
+            marker(colind(j)) = marker(colind(j)) + 1
+        end do
+    end do
+    colptr_f(0) = 0
+    do j = 0, n - 1
+        colptr_f(j + 1) = colptr_f(j) + marker(j)
+        marker(j) = colptr_f(j)
+    end do
+
+    ! Transfer the matrix into the compressed column storage.
+    do i = 0, m - 1
+        do j = int(rowptr(i), c_int), int(rowptr(i + 1), c_int) - 1
+            col = int(colind(j), c_int)
+            relpos = int(marker(col), c_int)
+            rowind_f(relpos) = i
+            at_f(relpos) = a(j)
+            marker(col) = marker(col) + 1
+        end do
+    end do
+
+    call superlu_free(marker_ptr)
+end subroutine ${P}$CompRow_to_CompCol
+
+!> Print a compressed-column SuperMatrix.
+subroutine ${P}$Print_CompCol_Matrix(what, A) &
+        bind(C, name="${P}$Print_CompCol_Matrix")
+    use iso_c_binding, only: c_char, c_int, c_double, c_f_pointer
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: SuperMatrix, NCformat
+    use superlu_libc, only: slu_print, f_string, libc_fflush, libc_stdout, NL
+    use superlu_fmt, only: fmt_d, fmt_f
+    implicit none
+    character(kind=c_char), intent(in) :: what(*)
+    type(SuperMatrix), intent(in) :: A
+    type(NCformat), pointer :: Astore
+    ${T}$, pointer :: val(:)
+    integer(int_t), pointer :: rowind(:), colptr(:)
+    integer(int_t) :: i, nnz_col
+    integer(c_int) :: n, ierr
+
+    call slu_print(NL // "CompCol matrix " // f_string(what) // ":" // NL)
+    call slu_print("Stype " // fmt_d(A%Stype) // ", Dtype " // &
+                   fmt_d(A%Dtype) // ", Mtype " // fmt_d(A%Mtype) // NL)
+    n = int(A%ncol, c_int)
+    call c_f_pointer(A%Store, Astore)
+    call c_f_pointer(Astore%colptr, colptr, [n + 1])
+    colptr(0:) => colptr
+    nnz_col = colptr(n)
+    if (nnz_col > 0) then
+        call c_f_pointer(Astore%nzval, val, [nnz_col])
+        val(0:) => val
+        call c_f_pointer(Astore%rowind, rowind, [nnz_col])
+        rowind(0:) => rowind
+    end if
+
+    call slu_print("nrow " // fmt_d(int(A%nrow, c_int)) // ", ncol " // &
+                   fmt_d(int(A%ncol, c_int)) // ", nnz " // &
+                   fmt_d(Astore%nnz) // NL)
+    call slu_print("nzval: ")
+    do i = 0, nnz_col - 1
+        call slu_print(fmt_f(real(val(i), c_double)) // "  ")
+    end do
+    call slu_print(NL // "rowind: ")
+    do i = 0, nnz_col - 1
+        call slu_print(fmt_d(rowind(i)) // "  ")
+    end do
+    call slu_print(NL // "colptr: ")
+    do i = 0, n
+        call slu_print(fmt_d(colptr(i)) // "  ")
+    end do
+    call slu_print(NL)
+    ierr = libc_fflush(libc_stdout)
+end subroutine ${P}$Print_CompCol_Matrix
+
+!> Print a supernode SuperMatrix.
+subroutine ${P}$Print_SuperNode_Matrix(what, A) &
+        bind(C, name="${P}$Print_SuperNode_Matrix")
+    use iso_c_binding, only: c_char, c_int, c_double, c_f_pointer
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: SuperMatrix, SCformat
+    use superlu_libc, only: slu_print, f_string, libc_fflush, libc_stdout, NL
+    use superlu_fmt, only: fmt_d, fmt_e
+    implicit none
+    character(kind=c_char), intent(in) :: what(*)
+    type(SuperMatrix), intent(in) :: A
+    type(SCformat), pointer :: Astore
+    ${T}$, pointer :: val(:)
+    integer(c_int), pointer :: col_to_sup(:), sup_to_col(:)
+    integer(int_t), pointer :: rowind(:), rowind_colptr(:), nzval_colptr(:)
+    integer(int_t) :: i, j, k, c, d, n, nsup
+    integer(c_int) :: ierr
+    character(len=1), parameter :: TAB = achar(9)
+
+    call slu_print(NL // "SuperNode matrix " // f_string(what) // ":" // NL)
+    call slu_print("Stype " // fmt_d(A%Stype) // ", Dtype " // &
+                   fmt_d(A%Dtype) // ", Mtype " // fmt_d(A%Mtype) // NL)
+    n = A%ncol
+    call c_f_pointer(A%Store, Astore)
+    call c_f_pointer(Astore%col_to_sup, col_to_sup, [n + 1])
+    col_to_sup(0:) => col_to_sup
+    call c_f_pointer(Astore%sup_to_col, sup_to_col, [Astore%nsuper + 2])
+    sup_to_col(0:) => sup_to_col
+    call c_f_pointer(Astore%rowind_colptr, rowind_colptr, [n + 1])
+    rowind_colptr(0:) => rowind_colptr
+    call c_f_pointer(Astore%nzval_colptr, nzval_colptr, [n + 1])
+    nzval_colptr(0:) => nzval_colptr
+    if (nzval_colptr(n) > 0) then
+        call c_f_pointer(Astore%nzval, val, [nzval_colptr(n)])
+        val(0:) => val
+    end if
+    if (rowind_colptr(n) > 0) then
+        call c_f_pointer(Astore%rowind, rowind, [rowind_colptr(n)])
+        rowind(0:) => rowind
+    end if
+
+    call slu_print("nrow " // fmt_d(int(A%nrow, c_int)) // ", ncol " // &
+                   fmt_d(int(A%ncol, c_int)) // ", nnz " // &
+                   fmt_d(Astore%nnz) // ", nsuper " // &
+                   fmt_d(int(Astore%nsuper, c_int)) // NL)
+    call slu_print("nzval:" // NL)
+    do k = 0, Astore%nsuper
+        c = sup_to_col(k)
+        nsup = sup_to_col(k + 1) - c
+        do j = c, c + nsup - 1
+            d = nzval_colptr(j)
+            do i = rowind_colptr(c), rowind_colptr(c + 1) - 1
+                call slu_print(fmt_d(int(rowind(i), c_int)) // TAB // &
+                               fmt_d(int(j, c_int)) // TAB // &
+                               fmt_e(real(val(d), c_double)) // NL)
+                d = d + 1
+            end do
+        end do
+    end do
+
+    call slu_print(NL // "nzval_colptr: ")
+    do i = 0, n
+        call slu_print(fmt_d(nzval_colptr(i)) // "  ")
+    end do
+    call slu_print(NL // "rowind: ")
+    do i = 0, rowind_colptr(n) - 1
+        call slu_print(fmt_d(rowind(i)) // "  ")
+    end do
+    call slu_print(NL // "rowind_colptr: ")
+    do i = 0, n
+        call slu_print(fmt_d(rowind_colptr(i)) // "  ")
+    end do
+    call slu_print(NL // "col_to_sup: ")
+    do i = 0, n - 1
+        call slu_print(fmt_d(col_to_sup(i)) // "  ")
+    end do
+    call slu_print(NL // "sup_to_col: ")
+    do i = 0, Astore%nsuper + 1
+        call slu_print(fmt_d(sup_to_col(i)) // "  ")
+    end do
+    call slu_print(NL)
+    ierr = libc_fflush(libc_stdout)
+end subroutine ${P}$Print_SuperNode_Matrix
+
+!> Print a dense SuperMatrix.
+subroutine ${P}$Print_Dense_Matrix(what, A) &
+        bind(C, name="${P}$Print_Dense_Matrix")
+    use iso_c_binding, only: c_char, c_int, c_double, c_f_pointer
+    use superlu_kinds, only: ${K}$
+    use superlu_types, only: SuperMatrix, DNformat
+    use superlu_libc, only: slu_print, f_string, libc_fflush, libc_stdout, NL
+    use superlu_fmt, only: fmt_d, fmt_f
+    implicit none
+    character(kind=c_char), intent(in) :: what(*)
+    type(SuperMatrix), intent(in) :: A
+    type(DNformat), pointer :: Astore
+    ${T}$, pointer :: val(:)
+    integer(c_int) :: i, j, lda, ierr
+
+    call c_f_pointer(A%Store, Astore)
+    lda = int(Astore%lda, c_int)
+
+    call slu_print(NL // "Dense matrix " // f_string(what) // ":" // NL)
+    call slu_print("Stype " // fmt_d(A%Stype) // ", Dtype " // &
+                   fmt_d(A%Dtype) // ", Mtype " // fmt_d(A%Mtype) // NL)
+    call slu_print("nrow " // fmt_d(int(A%nrow, c_int)) // ", ncol " // &
+                   fmt_d(int(A%ncol, c_int)) // ", lda " // fmt_d(lda) // NL)
+    call slu_print(NL // "nzval: ")
+    if (A%ncol > 0 .and. lda > 0) then
+        call c_f_pointer(Astore%nzval, val, [int(A%ncol, c_int) * lda])
+        val(0:) => val
+    end if
+    do j = 0, int(A%ncol, c_int) - 1
+        do i = 0, int(A%nrow, c_int) - 1
+            call slu_print(fmt_f(real(val(i + j * lda), c_double)) // "  ")
+        end do
+        call slu_print(NL)
+    end do
+    call slu_print(NL)
+    ierr = libc_fflush(libc_stdout)
+end subroutine ${P}$Print_Dense_Matrix
+
+!> Diagnostic print of column "jcol" in the U/L factor.
+subroutine ${P}$print_lu_col(msg, jcol, pivrow, xprune, Glu) &
+        bind(C, name="${P}$print_lu_col")
+    use iso_c_binding, only: c_char, c_int, c_double, c_f_pointer
+    use superlu_kinds, only: int_t, ${K}$
+    use superlu_types, only: GlobalLU_t
+    use superlu_libc, only: slu_print, f_string, libc_fflush, libc_stdout, NL
+    use superlu_fmt, only: fmt_d, fmt_f
+    implicit none
+    character(kind=c_char), intent(in) :: msg(*)
+    integer(c_int), value :: jcol, pivrow
+    integer(int_t), intent(in) :: xprune(0:*)
+    type(GlobalLU_t), intent(in) :: Glu
+    integer(int_t) :: i, k
+    integer(c_int) :: fsupc, ierr
+    integer(c_int), pointer :: xsup(:), supno(:)
+    integer(int_t), pointer :: xlsub(:), lsub(:), xlusup(:), usub(:), xusub(:)
+    ${T}$, pointer :: lusup(:), ucol(:)
+    character(len=1), parameter :: TAB = achar(9)
+
+    call c_f_pointer(Glu%xsup, xsup, [Glu%n + 1])
+    xsup(0:) => xsup
+    call c_f_pointer(Glu%supno, supno, [Glu%n + 1])
+    supno(0:) => supno
+    call c_f_pointer(Glu%xlsub, xlsub, [Glu%n + 1])
+    xlsub(0:) => xlsub
+    call c_f_pointer(Glu%lsub, lsub, [Glu%nzlmax])
+    lsub(0:) => lsub
+    call c_f_pointer(Glu%xlusup, xlusup, [Glu%n + 1])
+    xlusup(0:) => xlusup
+    call c_f_pointer(Glu%lusup, lusup, [Glu%nzlumax])
+    lusup(0:) => lusup
+    call c_f_pointer(Glu%xusub, xusub, [Glu%n + 1])
+    xusub(0:) => xusub
+    call c_f_pointer(Glu%usub, usub, [Glu%nzumax])
+    usub(0:) => usub
+    call c_f_pointer(Glu%ucol, ucol, [Glu%nzumax])
+    ucol(0:) => ucol
+
+    call slu_print(f_string(msg))
+    call slu_print("col " // fmt_d(jcol) // ": pivrow " // fmt_d(pivrow) // &
+                   ", supno " // fmt_d(supno(jcol)) // ", xprune " // &
+                   fmt_d(xprune(jcol)) // NL)
+
+    call slu_print(TAB // "U-col:" // NL)
+    do i = xusub(jcol), xusub(jcol + 1) - 1
+        call slu_print(TAB // fmt_d(int(usub(i), c_int)) // &
+                       fmt_f(real(ucol(i), c_double), 4, 10) // NL)
+    end do
+    call slu_print(TAB // "L-col in rectangular snode:" // NL)
+    fsupc = xsup(supno(jcol))
+    i = xlsub(fsupc)
+    k = xlusup(jcol)
+    do while (i < xlsub(fsupc + 1) .and. k < xlusup(jcol + 1))
+        call slu_print(TAB // fmt_d(int(lsub(i), c_int)) // TAB // &
+                       fmt_f(real(lusup(k), c_double), 4, 10) // NL)
+        i = i + 1
+        k = k + 1
+    end do
+    ierr = libc_fflush(libc_stdout)
+end subroutine ${P}$print_lu_col
+
+!> Check whether tempv[] == 0.
+subroutine ${P}$check_tempv(n, tempv) bind(C, name="${P}$check_tempv")
+    use iso_c_binding, only: c_int, c_double, c_null_char
+    use superlu_kinds, only: ${K}$
+    use superlu_libc, only: libc_fputs, libc_stderr, NL
+    use superlu_fmt, only: fmt_d, fmt_f
+    use superlu_api, only: superlu_abort_and_exit
+    implicit none
+    integer(c_int), value :: n
+    ${T}$, intent(in) :: tempv(0:*)
+    integer(c_int) :: i, ierr
+
+    do i = 0, n - 1
+        if (tempv(i) /= 0.0_${K}$) then
+            ierr = libc_fputs("tempv[" // fmt_d(i) // "] = " // &
+                              fmt_f(real(tempv(i), c_double)) // NL // &
+                              c_null_char, libc_stderr)
+            call superlu_abort_and_exit("${P}$check_tempv" // NL // c_null_char)
+        end if
+    end do
+end subroutine ${P}$check_tempv
+
+!> Generate exact solution vector of all 1s.
+subroutine ${P}$GenXtrue(n, nrhs, x, ldx) bind(C, name="${P}$GenXtrue")
+    use iso_c_binding, only: c_int
+    use superlu_kinds, only: ${K}$
+    implicit none
+    integer(c_int), value :: n, nrhs, ldx
+    ${T}$, intent(out) :: x(0:*)
+    integer(c_int) :: i, j
+
+    do j = 0, nrhs - 1
+        do i = 0, n - 1
+            x(i + j * ldx) = 1.0_${K}$
+        end do
+    end do
+end subroutine ${P}$GenXtrue
+
+!> Let rhs = op(A) * x so the solution vector is x.
+subroutine ${P}$FillRHS(trans, nrhs, x, ldx, A, B) bind(C, name="${P}$FillRHS")
+    use iso_c_binding, only: c_int, c_char, c_null_char, c_f_pointer
+    use superlu_kinds, only: ${K}$
+    use superlu_types, only: SuperMatrix, DNformat, NOTRANS
+    use superlu_api, only: sp_${P}$gemm
+    implicit none
+    integer(c_int), value :: trans, nrhs, ldx
+    ${T}$, intent(in) :: x(*)
+    type(SuperMatrix), intent(in) :: A
+    type(SuperMatrix), intent(inout) :: B
+    type(DNformat), pointer :: Bstore
+    ${T}$, pointer :: rhs(:)
+    ${T}$, parameter :: one = 1.0_${K}$, zero = 0.0_${K}$
+    integer(c_int) :: ldc, ierr
+    character(kind=c_char) :: transc(2), transb(2)
+
+    call c_f_pointer(B%Store, Bstore)
+    ldc = int(Bstore%lda, c_int)
+    call c_f_pointer(Bstore%nzval, rhs, [max(ldc * nrhs, 1_c_int)])
+
+    if (trans == NOTRANS) then
+        transc(1) = "N"
+    else
+        transc(1) = "T"
+    end if
+    transc(2) = c_null_char
+    transb(1) = "N"
+    transb(2) = c_null_char
+
+    ierr = sp_${P}$gemm(transc, transb, int(A%nrow, c_int), nrhs, &
+                        int(A%ncol, c_int), one, A, x, ldx, zero, rhs, ldc)
+end subroutine ${P}$FillRHS
+
+!> Fill a ${TNAME}$ array with a given value.
+subroutine ${P}$fill(a, alen, dval) bind(C, name="${P}$fill")
+    use iso_c_binding, only: c_int
+    use superlu_kinds, only: ${K}$
+    implicit none
+    ${T}$, intent(out) :: a(0:*)
+    integer(c_int), value :: alen
+    ${T}$, value :: dval
+    integer(c_int) :: i
+
+    do i = 0, alen - 1
+        a(i) = dval
+    end do
+end subroutine ${P}$fill
+
+!> Check the inf-norm of the error vector.
+subroutine ${P}$inf_norm_error(nrhs, X, xtrue) bind(C, name="${P}$inf_norm_error")
+    use iso_c_binding, only: c_int, c_double, c_f_pointer
+    use superlu_kinds, only: ${K}$
+    use superlu_types, only: SuperMatrix, DNformat
+    use superlu_libc, only: slu_print, NL
+    use superlu_fmt, only: fmt_e
+    implicit none
+    integer(c_int), value :: nrhs
+    type(SuperMatrix), intent(in) :: X
+    ${T}$, intent(in) :: xtrue(0:*)
+    type(DNformat), pointer :: Xstore
+    ${T}$, pointer :: Xmat(:)
+    real(${K}$) :: err, xnorm
+    integer(c_int) :: i, j, off
+
+    call c_f_pointer(X%Store, Xstore)
+    if (nrhs > 0 .and. Xstore%lda > 0) then
+        call c_f_pointer(Xstore%nzval, Xmat, [nrhs * int(Xstore%lda, c_int)])
+        Xmat(0:) => Xmat
+    end if
+
+    do j = 0, nrhs - 1
+        off = j * int(Xstore%lda, c_int)
+        err = 0.0_${K}$
+        xnorm = 0.0_${K}$
+        do i = 0, int(X%nrow, c_int) - 1
+            err = max(err, abs(Xmat(off + i) - xtrue(i)))
+            xnorm = max(xnorm, abs(Xmat(off + i)))
+        end do
+        err = err / xnorm
+        call slu_print("||X - Xtrue||/||X|| = " // &
+                       fmt_e(real(err, c_double)) // NL)
+    end do
+end subroutine ${P}$inf_norm_error
+
+!> Print performance summary of the code.
+subroutine ${P}$PrintPerf(L, U, mem_usage, rpg, rcond, ferr, berr, equed, &
+        stat) bind(C, name="${P}$PrintPerf")
+    use iso_c_binding, only: c_char, c_double, c_float, c_f_pointer
+    use superlu_kinds, only: dp, ${K}$
+    use superlu_types, only: SuperMatrix, SCformat, NCformat, mem_usage_t, &
+                             SuperLUStat_t, NPHASES, FACT, RELAX, SOLVE, &
+                             ETREE, EQUIL, PH_RCOND => RCOND, REFINE
+    use superlu_libc, only: slu_print, f_string, NL
+    use superlu_fmt, only: fmt_d, fmt_e, fmt_f
+    implicit none
+    type(SuperMatrix), intent(in) :: L, U
+    type(mem_usage_t), intent(in) :: mem_usage
+    real(${K}$), value :: rpg, rcond
+    real(${K}$), intent(in) :: ferr(0:*), berr(0:*)
+    character(kind=c_char), intent(in) :: equed(*)
+    type(SuperLUStat_t), intent(in) :: stat
+    type(SCformat), pointer :: Lstore
+    type(NCformat), pointer :: Ustore
+    real(c_double), pointer :: utime(:)
+    real(c_float), pointer :: ops(:)
+    character(len=1), parameter :: TAB = achar(9)
+
+    call c_f_pointer(stat%utime, utime, [NPHASES])
+    utime(0:) => utime
+    call c_f_pointer(stat%ops, ops, [NPHASES])
+    ops(0:) => ops
+
+    if (utime(FACT) /= 0.0_dp) then
+        call slu_print("Factor flops = " // fmt_e(real(ops(FACT), dp)) // &
+                       TAB // "Mflops = " // &
+                       fmt_f(real(ops(FACT), dp) * 1.0e-6_dp / utime(FACT), 2, 8) // NL)
+    end if
+    call slu_print("Identify relaxed snodes" // TAB // "= " // &
+                   fmt_f(utime(RELAX), 2, 8) // NL)
+    if (utime(SOLVE) /= 0.0_dp) then
+        call slu_print("Solve flops = " // fmt_f(real(ops(SOLVE), dp), 0) // &
+                       ", Mflops = " // &
+                       fmt_f(real(ops(SOLVE), dp) * 1.0e-6_dp / utime(SOLVE), 2, 8) // NL)
+    end if
+
+    call c_f_pointer(L%Store, Lstore)
+    call c_f_pointer(U%Store, Ustore)
+    call slu_print(TAB // "No of nonzeros in factor L = " // &
+                   fmt_d(Lstore%nnz) // NL)
+    call slu_print(TAB // "No of nonzeros in factor U = " // &
+                   fmt_d(Ustore%nnz) // NL)
+    call slu_print(TAB // "No of nonzeros in L+U = " // &
+                   fmt_d(Lstore%nnz + Ustore%nnz) // NL)
+
+    call slu_print("L\U MB " // fmt_f(real(mem_usage%for_lu, dp) / 1.0e6_dp, 3) // &
+                   TAB // "total MB needed " // &
+                   fmt_f(real(mem_usage%total_needed, dp) / 1.0e6_dp, 3) // NL)
+    call slu_print("Number of memory expansions: " // &
+                   fmt_d(stat%expansions) // NL)
+
+    call slu_print(TAB // "Factor" // TAB // "Mflops" // TAB // "Solve" // &
+                   TAB // "Mflops" // TAB // "Etree" // TAB // "Equil" // &
+                   TAB // "Rcond" // TAB // "Refine" // NL)
+    call slu_print("PERF:" // &
+                   fmt_f(utime(FACT), 2, 8) // &
+                   fmt_f(real(ops(FACT), dp) * 1.0e-6_dp / utime(FACT), 2, 8) // &
+                   fmt_f(utime(SOLVE), 2, 8) // &
+                   fmt_f(real(ops(SOLVE), dp) * 1.0e-6_dp / utime(SOLVE), 2, 8) // &
+                   fmt_f(utime(ETREE), 2, 8) // &
+                   fmt_f(utime(EQUIL), 2, 8) // &
+                   fmt_f(utime(PH_RCOND), 2, 8) // &
+                   fmt_f(utime(REFINE), 2, 8) // NL)
+
+    call slu_print(TAB // "Rpg" // TAB // TAB // "Rcond" // TAB // TAB // &
+                   "Ferr" // TAB // TAB // "Berr" // TAB // TAB // &
+                   "Equil?" // NL)
+    call slu_print("NUM:" // TAB // fmt_e(real(rpg, dp)) // TAB // &
+                   fmt_e(real(rcond, dp)) // TAB // &
+                   fmt_e(real(ferr(0), dp)) // TAB // &
+                   fmt_e(real(berr(0), dp)) // TAB // &
+                   f_string(equed) // NL)
+end subroutine ${P}$PrintPerf
+
+!> Print content of a ${TNAME}$ array.
+integer(c_int) function print_${TNAME}$_vec(what, n, vec) &
+        bind(C, name="print_${TNAME}$_vec")
+    use iso_c_binding, only: c_char, c_int, c_double
+    use superlu_kinds, only: ${K}$
+    use superlu_libc, only: slu_print, f_string, NL
+    use superlu_fmt, only: fmt_d, fmt_f
+    implicit none
+    character(kind=c_char), intent(in) :: what(*)
+    integer(c_int), value :: n
+    ${T}$, intent(in) :: vec(0:*)
+    integer(c_int) :: i
+    character(len=1), parameter :: TAB = achar(9)
+
+    call slu_print(f_string(what) // ": n " // fmt_d(n) // NL)
+    do i = 0, n - 1
+        call slu_print(fmt_d(i) // TAB // fmt_f(real(vec(i), c_double)) // NL)
+    end do
+    print_${TNAME}$_vec = 0
+end function print_${TNAME}$_vec
